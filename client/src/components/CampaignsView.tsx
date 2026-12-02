@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Check,
   CheckCircle2,
   Copy,
+  Download,
   Edit3,
   ListChecks,
   Paperclip,
@@ -17,10 +19,16 @@ import {
 import type {
   CampaignDTO,
   CampaignJobDTO,
+  CampaignJobStatus,
   SenderDTO,
   SystemStatusDTO,
 } from '../../../shared/types';
 import { api } from '../api';
+import {
+  copyTextToClipboard,
+  formatCampaignLogsCsv,
+  formatCampaignLogsText,
+} from '../utils/clipboard';
 
 interface CampaignsViewProps {
   campaigns: CampaignDTO[];
@@ -46,22 +54,73 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | null>(null);
   const [jobs, setJobs] = useState<CampaignJobDTO[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
+  const [logFilter, setLogFilter] = useState<'all' | CampaignJobStatus>('all');
+  const [copiedMode, setCopiedMode] = useState<'all' | 'failed' | null>(null);
 
   const selectedCampaign = useMemo(
     () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
     [campaigns, selectedCampaignId]
   );
 
+  const filteredJobs = useMemo(
+    () => (logFilter === 'all' ? jobs : jobs.filter((j) => j.status === logFilter)),
+    [jobs, logFilter]
+  );
+
   const loadJobs = async (campaignId: number) => {
     setLoadingJobs(true);
     try {
-      const list = await api.getCampaignJobs(campaignId);
+      const list = await api.getCampaignJobs(campaignId, 2000);
       setJobs(list);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to load logs', 'error');
     } finally {
       setLoadingJobs(false);
     }
+  };
+
+  const handleCopyLogs = async (mode: 'all' | 'failed') => {
+    if (!selectedCampaign) return;
+    const targetJobs =
+      mode === 'failed'
+        ? jobs.filter((j) => j.status === 'failed')
+        : filteredJobs;
+
+    if (targetJobs.length === 0) {
+      onToast('No matching logs to copy.', 'error');
+      return;
+    }
+
+    const text = formatCampaignLogsText(selectedCampaign, targetJobs);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopiedMode(mode);
+      setTimeout(() => setCopiedMode(null), 2000);
+      onToast(
+        `Copied ${targetJobs.length} log entr${targetJobs.length === 1 ? 'y' : 'ies'}.`
+      );
+    } else {
+      onToast('Copy failed—use Download CSV instead.', 'error');
+    }
+  };
+
+  const handleDownloadCsv = () => {
+    if (!selectedCampaign) return;
+    const csv = formatCampaignLogsCsv(filteredJobs);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const safeName = selectedCampaign.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    link.href = url;
+    link.download = `${safeName || 'campaign'}-logs.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onToast('Downloaded CSV logs.');
   };
 
   useEffect(() => {
@@ -317,6 +376,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
+                        setLogFilter('all');
+                        setCopiedMode(null);
                         setSelectedCampaignId(c.id);
                         void loadJobs(c.id);
                       }}
@@ -370,31 +431,112 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       {selectedCampaign && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center sm:p-4">
           <div className="max-h-[88vh] w-full overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-w-4xl sm:rounded-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+            <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h3 className="font-bold text-slate-900">
                   Delivery Logs — {selectedCampaign.name}
                 </h3>
                 <p className="text-xs text-slate-500">
                   Sent: {selectedCampaign.sentCount} · Pending:{' '}
-                  {selectedCampaign.pendingCount} · Failed: {selectedCampaign.failedCount}
+                  {selectedCampaign.pendingCount} · Failed: {selectedCampaign.failedCount} ·
+                  Skipped: {selectedCampaign.skippedCount}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedCampaignId(null)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLogs('all')}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  {copiedMode === 'all' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600" /> Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" /> Copy Logs
+                    </>
+                  )}
+                </button>
+                {selectedCampaign.failedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyLogs('failed')}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                  >
+                    {copiedMode === 'failed' ? (
+                      <>
+                        <Check className="h-3.5 w-3.5" /> Copied Failed
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" /> Copy Failed
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleDownloadCsv}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  <Download className="h-3.5 w-3.5" /> CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCampaignId(null)}
+                  className="ml-auto rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 sm:ml-0"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
             </div>
 
-            <div className="max-h-[70vh] overflow-auto">
+            {/* Filter Pills */}
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 bg-slate-50/70 px-5 py-2">
+              {(
+                [
+                  { id: 'all', label: `All (${jobs.length})` },
+                  { id: 'sent', label: `Sent (${jobs.filter((j) => j.status === 'sent').length})` },
+                  {
+                    id: 'failed',
+                    label: `Failed (${jobs.filter((j) => j.status === 'failed').length})`,
+                  },
+                  {
+                    id: 'pending',
+                    label: `Pending (${jobs.filter((j) => j.status === 'pending').length})`,
+                  },
+                  {
+                    id: 'skipped',
+                    label: `Skipped (${jobs.filter((j) => j.status === 'skipped').length})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setLogFilter(tab.id)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    logFilter === tab.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="max-h-[62vh] overflow-auto">
               {loadingJobs && jobs.length === 0 ? (
                 <p className="p-8 text-center text-sm text-slate-500">Loading logs...</p>
+              ) : filteredJobs.length === 0 ? (
+                <p className="p-8 text-center text-sm text-slate-500">
+                  No log entries in this filter.
+                </p>
               ) : (
                 <div className="divide-y divide-slate-100">
-                  {jobs.map((j) => (
+                  {filteredJobs.map((j) => (
                     <div key={j.id} className="space-y-1 px-5 py-3 text-xs sm:text-sm">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">

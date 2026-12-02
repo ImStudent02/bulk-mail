@@ -553,7 +553,7 @@ export function createApp(deps: AppDependencies): Express {
       res.status(400).json({ error: 'Invalid campaign ID' });
       return;
     }
-    const limit = Math.min(500, Math.max(20, Number(req.query.limit) || 150));
+    const limit = Math.min(10000, Math.max(20, Number(req.query.limit) || 500));
     res.json(db.listCampaignJobs(id, limit));
   });
 

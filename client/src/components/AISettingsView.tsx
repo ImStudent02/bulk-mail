@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { AIConfigDTO, AIMode, SystemStatusDTO } from '../../../shared/types';
 import { api, PreviewOutputItem } from '../api';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 interface AISettingsViewProps {
   aiConfig: AIConfigDTO | null;
@@ -189,10 +190,10 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   };
 
   const copyText = async (val: string) => {
-    try {
-      await navigator.clipboard.writeText(val);
+    const ok = await copyTextToClipboard(val);
+    if (ok) {
       onToast(`Copied ${val}`);
-    } catch {
+    } else {
       onToast('Copy failed—select and copy manually.', 'error');
     }
   };

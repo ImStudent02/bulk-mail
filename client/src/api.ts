@@ -194,8 +194,8 @@ export const api = {
 
   // Campaigns
   listCampaigns: () => apiFetch<CampaignDTO[]>('/api/campaigns'),
-  getCampaignJobs: (id: number) =>
-    apiFetch<CampaignJobDTO[]>(`/api/campaigns/${id}/jobs`),
+  getCampaignJobs: (id: number, limit = 500) =>
+    apiFetch<CampaignJobDTO[]>(`/api/campaigns/${id}/jobs?limit=${limit}`),
   createCampaign: (input: CampaignCreateInput) =>
     apiFetch<CampaignDTO>('/api/campaigns', {
       method: 'POST',

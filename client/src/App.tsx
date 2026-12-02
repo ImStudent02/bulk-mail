@@ -29,6 +29,7 @@ import { CampaignsView } from './components/CampaignsView';
 import { ComposeView } from './components/ComposeView';
 import { ListsView } from './components/ListsView';
 import { SendersView } from './components/SendersView';
+import { copyTextToClipboard } from './utils/clipboard';
 
 type TabId = 'campaigns' | 'compose' | 'lists' | 'senders' | 'ai';
 
@@ -169,12 +170,8 @@ export const App: React.FC = () => {
     systemStatus?.lanUrls?.[0] ?? `http://localhost:${systemStatus?.port ?? 3000}`;
 
   const copyLanUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(primaryLanUrl);
-      showToast(`Copied LAN URL: ${primaryLanUrl}`);
-    } catch {
-      showToast(`LAN URL: ${primaryLanUrl}`);
-    }
+    const ok = await copyTextToClipboard(primaryLanUrl);
+    showToast(ok ? `Copied LAN URL: ${primaryLanUrl}` : `LAN URL: ${primaryLanUrl}`);
   };
 
   return (
