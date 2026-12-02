@@ -6,6 +6,7 @@ import type {
   CampaignCreateInput,
   CampaignDTO,
   CampaignJobDTO,
+  CampaignUpdateInput,
   ParsedEmailBody,
   ParsedListPreview,
   RecipientListSummary,
@@ -198,6 +199,11 @@ export const api = {
   createCampaign: (input: CampaignCreateInput) =>
     apiFetch<CampaignDTO>('/api/campaigns', {
       method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateCampaign: (id: number, input: CampaignUpdateInput) =>
+    apiFetch<CampaignDTO>(`/api/campaigns/${id}`, {
+      method: 'PUT',
       body: JSON.stringify(input),
     }),
   startCampaign: (id: number) =>

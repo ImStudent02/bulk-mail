@@ -32,8 +32,14 @@ import { SendersView } from './components/SendersView';
 
 type TabId = 'campaigns' | 'compose' | 'lists' | 'senders' | 'ai';
 
+export type ComposerSeed =
+  | { mode: 'edit'; campaign: CampaignDTO }
+  | { mode: 'clone'; campaign: CampaignDTO }
+  | null;
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>('compose');
+  const [composerSeed, setComposerSeed] = useState<ComposerSeed>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [systemStatus, setSystemStatus] = useState<SystemStatusDTO | null>(null);
   const [senders, setSenders] = useState<SenderDTO[]>([]);
@@ -334,7 +340,18 @@ export const App: React.FC = () => {
                   senders={senders}
                   systemStatus={systemStatus}
                   onRefresh={refreshAll}
-                  onGoCompose={() => setActiveTab('compose')}
+                  onGoCompose={() => {
+                    setComposerSeed(null);
+                    setActiveTab('compose');
+                  }}
+                  onEditCampaign={(c) => {
+                    setComposerSeed({ mode: 'edit', campaign: c });
+                    setActiveTab('compose');
+                  }}
+                  onCloneCampaign={(c) => {
+                    setComposerSeed({ mode: 'clone', campaign: c });
+                    setActiveTab('compose');
+                  }}
                   onToast={showToast}
                 />
               )}
@@ -345,8 +362,13 @@ export const App: React.FC = () => {
                   presets={presets}
                   templates={templates}
                   aiConfig={aiConfig}
+                  seed={composerSeed}
+                  onClearSeed={() => setComposerSeed(null)}
                   onRefresh={refreshAll}
-                  onCampaignCreated={() => setActiveTab('campaigns')}
+                  onCampaignCreated={() => {
+                    setComposerSeed(null);
+                    setActiveTab('campaigns');
+                  }}
                   onGoSenders={() => setActiveTab('senders')}
                   onToast={showToast}
                 />

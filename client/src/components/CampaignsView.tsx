@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Copy,
+  Edit3,
   ListChecks,
   Paperclip,
   Pause,
@@ -26,6 +28,8 @@ interface CampaignsViewProps {
   systemStatus: SystemStatusDTO | null;
   onRefresh: () => Promise<void>;
   onGoCompose: () => void;
+  onEditCampaign: (c: CampaignDTO) => void;
+  onCloneCampaign: (c: CampaignDTO) => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -35,6 +39,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   systemStatus,
   onRefresh,
   onGoCompose,
+  onEditCampaign,
+  onCloneCampaign,
   onToast,
 }) => {
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | null>(null);
@@ -288,6 +294,24 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
                         <RotateCcw className="h-3.5 w-3.5" /> Retry Failed ({c.failedCount})
+                      </button>
+                    )}
+                    {(c.status === 'draft' || c.status === 'paused') && (
+                      <button
+                        type="button"
+                        onClick={() => onEditCampaign(c)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" /> Edit
+                      </button>
+                    )}
+                    {(c.status === 'completed' || c.status === 'stopped') && (
+                      <button
+                        type="button"
+                        onClick={() => onCloneCampaign(c)}
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        <Copy className="h-3.5 w-3.5" /> Reuse
                       </button>
                     )}
                     <button

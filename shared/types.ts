@@ -206,6 +206,21 @@ export interface CampaignCreateInput {
   startImmediately?: boolean;
 }
 
+export interface CampaignUpdateInput {
+  name?: string;
+  listId?: number;
+  subjectTemplate?: string;
+  bodyHtmlTemplate?: string;
+  bodyTextTemplate?: string;
+  bodySourceType?: BodySourceType;
+  aiMode?: AIMode;
+  protectedTokens?: string[];
+  senderIds?: number[];
+  attachments?: AttachmentRef[];
+  includeUnsubscribe?: boolean;
+  startImmediately?: boolean;
+}
+
 export interface CampaignJobDTO {
   id: number;
   campaignId: number;

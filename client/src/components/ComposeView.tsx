@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -23,11 +23,13 @@ import type {
   AIMode,
   AttachmentRef,
   BodySourceType,
+  CampaignDTO,
   RecipientListSummary,
   SenderDTO,
   SenderPresetInfo,
   TemplateDTO,
 } from '../../../shared/types';
+import type { ComposerSeed } from '../App';
 import { api, PreviewOutputItem } from '../api';
 import { SenderFormModal } from './SenderFormModal';
 
@@ -37,6 +39,8 @@ interface ComposeViewProps {
   presets: SenderPresetInfo[];
   templates: TemplateDTO[];
   aiConfig: AIConfigDTO | null;
+  seed?: ComposerSeed;
+  onClearSeed?: () => void;
   onRefresh: () => Promise<void>;
   onCampaignCreated: () => void;
   onGoSenders: () => void;
@@ -51,6 +55,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   presets,
   templates,
   aiConfig,
+  seed = null,
+  onClearSeed,
   onRefresh,
   onCampaignCreated,
   onGoSenders,
@@ -106,6 +112,66 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [testEmail, setTestEmail] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const editingCampaign: CampaignDTO | null =
+    seed?.mode === 'edit' ? seed.campaign : null;
+  const isPausedEdit = editingCampaign?.status === 'paused';
+
+  const appliedSeedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!seed) {
+      appliedSeedKeyRef.current = null;
+      return;
+    }
+    const key = `${seed.mode}:${seed.campaign.id}`;
+    if (appliedSeedKeyRef.current === key) return;
+    appliedSeedKeyRef.current = key;
+
+    const c = seed.campaign;
+    setCampaignName(seed.mode === 'clone' ? `${c.name} (Copy)` : c.name);
+    setSelectedListId(c.listId);
+    setListMode('existing');
+    setSubject(c.subjectTemplate);
+    setBodyText(c.bodyTextTemplate);
+    setBodyHtml(c.bodyHtmlTemplate);
+    setBodySourceType(c.bodySourceType);
+    setUploadedBodyFilename(null);
+    setEditTab(!c.bodyTextTemplate && c.bodyHtmlTemplate ? 'html' : 'text');
+    setAttachments(c.attachments ?? []);
+    setAiMode(c.aiMode);
+    setProtectedTokensRaw((c.protectedTokens ?? []).join(', '));
+    setIncludeUnsubscribe(c.includeUnsubscribe);
+    setPreviews([]);
+
+    if (c.senderIds.length === 0) {
+      setFromMode('all');
+      setMultiSenderIds([]);
+    } else if (c.senderIds.length === 1) {
+      setFromMode('single');
+      setSingleSenderId(c.senderIds[0]);
+      setMultiSenderIds([]);
+    } else {
+      setFromMode('multi');
+      setMultiSenderIds(c.senderIds);
+    }
+  }, [seed]);
+
+  const handleResetCompose = () => {
+    onClearSeed?.();
+    setCampaignName('');
+    setSubject('Quick announcement for {{name|there}}');
+    setBodyText(
+      'Hi {{name|there}},\n\nWe wanted to share an important update with you.\n\nBest regards,\nThe Team'
+    );
+    setBodyHtml('');
+    setBodySourceType('editor');
+    setUploadedBodyFilename(null);
+    setEditTab('text');
+    setAttachments([]);
+    setProtectedTokensRaw('');
+    setPreviews([]);
+  };
 
   useEffect(() => {
     if (singleSenderId === 0 && senders.length > 0) {
@@ -369,30 +435,55 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       const name =
         campaignName.trim() ||
         `${activeList?.name ?? 'Campaign'} (${new Date().toLocaleDateString()})`;
+      const htmlPayload =
+        editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml;
 
-      await api.createCampaign({
-        name,
-        listId: selectedListId,
-        subjectTemplate: subject,
-        bodyHtmlTemplate: editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml,
-        bodyTextTemplate: bodyText,
-        bodySourceType,
-        aiMode,
-        protectedTokens,
-        senderIds: resolvedSenderIds,
-        attachments,
-        includeUnsubscribe,
-        startImmediately,
-      });
-      await onRefresh();
-      onToast(
-        startImmediately
-          ? `Campaign "${name}" started!`
-          : `Campaign "${name}" saved as draft.`
-      );
+      if (editingCampaign) {
+        await api.updateCampaign(editingCampaign.id, {
+          name,
+          listId: isPausedEdit ? editingCampaign.listId : selectedListId,
+          subjectTemplate: subject,
+          bodyHtmlTemplate: htmlPayload,
+          bodyTextTemplate: bodyText,
+          bodySourceType,
+          aiMode,
+          protectedTokens,
+          senderIds: resolvedSenderIds,
+          attachments,
+          includeUnsubscribe,
+          startImmediately,
+        });
+        await onRefresh();
+        onToast(
+          startImmediately
+            ? `Updated and resumed "${name}"!`
+            : `Saved changes to "${name}".`
+        );
+      } else {
+        await api.createCampaign({
+          name,
+          listId: selectedListId,
+          subjectTemplate: subject,
+          bodyHtmlTemplate: htmlPayload,
+          bodyTextTemplate: bodyText,
+          bodySourceType,
+          aiMode,
+          protectedTokens,
+          senderIds: resolvedSenderIds,
+          attachments,
+          includeUnsubscribe,
+          startImmediately,
+        });
+        await onRefresh();
+        onToast(
+          startImmediately
+            ? `Campaign "${name}" started!`
+            : `Campaign "${name}" saved as draft.`
+        );
+      }
       onCampaignCreated();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to create campaign', 'error');
+      onToast(err instanceof Error ? err.message : 'Failed to save campaign', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -400,12 +491,38 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Edit / Reuse Banner */}
+      {seed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-xs sm:text-sm">
+          <div className="font-semibold text-indigo-950">
+            {seed.mode === 'edit' ? (
+              <>
+                Editing {seed.campaign.status} campaign:{' '}
+                <span className="underline">{seed.campaign.name}</span>
+              </>
+            ) : (
+              <>
+                Creating new campaign based on:{' '}
+                <span className="underline">{seed.campaign.name}</span>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleResetCompose}
+            className="rounded-lg border border-indigo-200 bg-white px-3 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+          >
+            {seed.mode === 'edit' ? 'Cancel Edit' : 'Start Fresh'}
+          </button>
+        </div>
+      )}
+
       {/* FROM + CAMPAIGN HEADER CARD (Solves "Where is From?") */}
       <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h1 className="text-lg font-bold text-slate-900 sm:text-xl">
-              New Email Campaign
+              {editingCampaign ? 'Edit Email Campaign' : 'New Email Campaign'}
             </h1>
             <p className="text-xs text-slate-500 sm:text-sm">
               Pick who sends it (<strong>From</strong>), who receives it (<strong>To list</strong>), and your message.
@@ -576,26 +693,28 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               <Users className="h-5 w-5 text-indigo-600" />
               To: Email List
             </h2>
-            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setListMode('existing')}
-                className={`rounded-md px-2.5 py-1 ${
-                  listMode === 'existing' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
-              >
-                Saved ({lists.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setListMode('upload')}
-                className={`rounded-md px-2.5 py-1 ${
-                  listMode === 'upload' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                }`}
-              >
-                Upload Excel / CSV
-              </button>
-            </div>
+            {!isPausedEdit && (
+              <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setListMode('existing')}
+                  className={`rounded-md px-2.5 py-1 ${
+                    listMode === 'existing' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  Saved ({lists.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setListMode('upload')}
+                  className={`rounded-md px-2.5 py-1 ${
+                    listMode === 'upload' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                  }`}
+                >
+                  Upload Excel / CSV
+                </button>
+              </div>
+            )}
           </div>
 
           {listMode === 'existing' ? (
@@ -609,8 +728,9 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 <>
                   <select
                     value={selectedListId}
+                    disabled={isPausedEdit}
                     onChange={(e) => setSelectedListId(Number(e.target.value))}
-                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium focus:border-indigo-500 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium focus:border-indigo-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-600"
                   >
                     <option value={0}>-- Select a recipient list --</option>
                     {lists.map((l) => (
@@ -619,6 +739,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                       </option>
                     ))}
                   </select>
+                  {isPausedEdit && (
+                    <p className="text-xs text-amber-700">
+                      Recipient list is locked while paused so already-sent emails stay tracked ({editingCampaign?.sentCount} sent, {editingCampaign?.pendingCount} pending).
+                    </p>
+                  )}
 
                   {activeList && (
                     <div className="rounded-xl bg-slate-50 p-3.5 text-xs text-slate-700">
@@ -1029,13 +1154,28 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           </div>
 
           <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            {editingCampaign && (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleResetCompose}
+                className="inline-flex min-h-[42px] items-center justify-center rounded-xl border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+            )}
             <button
               type="button"
               disabled={submitting}
               onClick={() => handleCreateCampaign(false)}
               className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
             >
-              <Eye className="h-4 w-4" /> Save Draft
+              <Eye className="h-4 w-4" />{' '}
+              {editingCampaign
+                ? isPausedEdit
+                  ? 'Save Changes (Keep Paused)'
+                  : 'Save Draft Changes'
+                : 'Save Draft'}
             </button>
             <button
               type="button"
@@ -1044,7 +1184,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
             >
               <Play className="h-4 w-4" />
-              {submitting ? 'Starting...' : 'Send Campaign Now'}
+              {submitting
+                ? 'Saving...'
+                : editingCampaign
+                  ? isPausedEdit
+                    ? 'Save & Resume'
+                    : 'Save & Launch'
+                  : 'Send Campaign Now'}
             </button>
           </div>
         </div>

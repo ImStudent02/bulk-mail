@@ -12,6 +12,7 @@ import {
   CampaignJobDTO,
   CampaignJobStatus,
   CampaignStatus,
+  CampaignUpdateInput,
   RecipientListSummary,
   RecipientRow,
   SenderDTO,
@@ -802,15 +803,19 @@ export class AppDatabase {
     return row ? this.mapCampaignRow(row) : null;
   }
 
-  public createCampaign(input: CampaignCreateInput): CampaignDTO {
-    const list = this.getRecipientList(input.listId);
+  private populateJobsForCampaign(
+    campaignId: number,
+    listId: number,
+    now: string
+  ): number {
+    const list = this.getRecipientList(listId);
     if (!list) {
       throw new Error('Recipient list not found');
     }
 
     const recipients = this.db
       .prepare('SELECT * FROM recipients WHERE list_id = ? ORDER BY id ASC')
-      .all(input.listId) as Array<Record<string, unknown>>;
+      .all(listId) as Array<Record<string, unknown>>;
 
     if (recipients.length === 0) {
       throw new Error('Selected recipient list has no recipients');
@@ -819,6 +824,49 @@ export class AppDatabase {
     const suppressedSet = new Set(
       this.listSuppressions().map((s) => s.email.toLowerCase())
     );
+
+    const insertJob = this.db.prepare(
+      `INSERT INTO campaign_jobs (
+        campaign_id, recipient_id, recipient_email, variables_json, status, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    let skippedCount = 0;
+    for (const r of recipients) {
+      const email = String(r.email).trim().toLowerCase();
+      const isValid = Boolean(r.is_valid);
+      const isSupp = suppressedSet.has(email);
+      const status: CampaignJobStatus = !isValid || isSupp ? 'skipped' : 'pending';
+      const reason = !isValid
+        ? 'Invalid email format'
+        : isSupp
+          ? 'In suppression / unsubscribe list'
+          : null;
+      if (status === 'skipped') skippedCount++;
+
+      insertJob.run(
+        campaignId,
+        Number(r.id),
+        email,
+        String(r.variables_json || '{}'),
+        status,
+        reason,
+        now
+      );
+    }
+
+    this.db
+      .prepare('UPDATE campaigns SET total_jobs = ?, skipped_count = ? WHERE id = ?')
+      .run(recipients.length, skippedCount, campaignId);
+
+    return recipients.length;
+  }
+
+  public createCampaign(input: CampaignCreateInput): CampaignDTO {
+    const list = this.getRecipientList(input.listId);
+    if (!list) {
+      throw new Error('Recipient list not found');
+    }
 
     const now = new Date().toISOString();
     const initialStatus: CampaignStatus = input.startImmediately ? 'running' : 'draft';
@@ -832,7 +880,7 @@ export class AppDatabase {
             body_source_type, ai_mode, protected_tokens_json, sender_ids_json, attachments_json,
             include_unsubscribe, status, total_jobs, sent_count, failed_count, skipped_count,
             created_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
         )
         .run(
           input.name.trim(),
@@ -847,55 +895,84 @@ export class AppDatabase {
           JSON.stringify(input.attachments ?? []),
           input.includeUnsubscribe ? 1 : 0,
           initialStatus,
-          recipients.length,
-          0,
           now,
           input.startImmediately ? now : null
         );
 
       const campaignId = Number(res.lastInsertRowid);
-      const insertJob = this.db.prepare(
-        `INSERT INTO campaign_jobs (
-          campaign_id, recipient_id, recipient_email, variables_json, status, error_message, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      );
-
-      let skippedCount = 0;
-      for (const r of recipients) {
-        const email = String(r.email).trim().toLowerCase();
-        const isValid = Boolean(r.is_valid);
-        const isSupp = suppressedSet.has(email);
-        const status: CampaignJobStatus = !isValid || isSupp ? 'skipped' : 'pending';
-        const reason = !isValid
-          ? 'Invalid email format'
-          : isSupp
-            ? 'In suppression / unsubscribe list'
-            : null;
-        if (status === 'skipped') skippedCount++;
-
-        insertJob.run(
-          campaignId,
-          Number(r.id),
-          email,
-          String(r.variables_json || '{}'),
-          status,
-          reason,
-          now
-        );
-      }
-
-      if (skippedCount > 0) {
-        this.db
-          .prepare('UPDATE campaigns SET skipped_count = ? WHERE id = ?')
-          .run(skippedCount, campaignId);
-      }
-
+      this.populateJobsForCampaign(campaignId, input.listId, now);
       this.recomputeCampaignProgress(campaignId);
       this.db.exec('COMMIT');
 
       const created = this.getCampaign(campaignId);
       if (!created) throw new Error('Failed to create campaign');
       return created;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public updateCampaign(id: number, input: CampaignUpdateInput): CampaignDTO | null {
+    const existing = this.getCampaign(id);
+    if (!existing) return null;
+
+    if (existing.status === 'running') {
+      throw new Error('Pause the campaign before editing.');
+    }
+    if (existing.status === 'completed' || existing.status === 'stopped') {
+      throw new Error('Completed or stopped campaigns cannot be edited. Use Reuse instead.');
+    }
+
+    const nextListId = input.listId ?? existing.listId;
+    if (existing.status === 'paused' && nextListId !== existing.listId) {
+      throw new Error('Cannot change the recipient list of a paused campaign.');
+    }
+
+    const now = new Date().toISOString();
+    const nextStatus: CampaignStatus = input.startImmediately
+      ? 'running'
+      : existing.status;
+    const nextStartedAt =
+      nextStatus === 'running' && !existing.startedAt ? now : existing.startedAt;
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `UPDATE campaigns SET
+            name = ?, list_id = ?, subject_template = ?, body_html_template = ?,
+            body_text_template = ?, body_source_type = ?, ai_mode = ?,
+            protected_tokens_json = ?, sender_ids_json = ?, attachments_json = ?,
+            include_unsubscribe = ?, status = ?, started_at = ?, completed_at = NULL
+           WHERE id = ?`
+        )
+        .run(
+          (input.name ?? existing.name).trim(),
+          nextListId,
+          input.subjectTemplate ?? existing.subjectTemplate,
+          input.bodyHtmlTemplate ?? existing.bodyHtmlTemplate,
+          input.bodyTextTemplate ?? existing.bodyTextTemplate,
+          input.bodySourceType ?? existing.bodySourceType,
+          input.aiMode ?? existing.aiMode,
+          JSON.stringify(input.protectedTokens ?? existing.protectedTokens),
+          JSON.stringify(input.senderIds ?? existing.senderIds),
+          JSON.stringify(input.attachments ?? existing.attachments),
+          (input.includeUnsubscribe ?? existing.includeUnsubscribe) ? 1 : 0,
+          nextStatus,
+          nextStartedAt,
+          id
+        );
+
+      if (existing.status === 'draft' && nextListId !== existing.listId) {
+        this.db.prepare('DELETE FROM campaign_jobs WHERE campaign_id = ?').run(id);
+        this.populateJobsForCampaign(id, nextListId, now);
+      }
+
+      this.recomputeCampaignProgress(id);
+      this.db.exec('COMMIT');
+
+      return this.getCampaign(id);
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;

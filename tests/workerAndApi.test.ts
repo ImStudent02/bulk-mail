@@ -316,3 +316,132 @@ test('supports multiple optional email attachments, delivery, cleanup, and DB mi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('edits draft and paused campaigns safely while blocking edits on running/completed campaigns', async () => {
+  const db = new AppDatabase(':memory:');
+  const transport = new MockTransport();
+  const worker = new CampaignWorker(db, transport, undefined, 60000);
+  const app = createApp({ db, transport, worker, port: 3000 });
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const sender = await fetch(`${baseUrl}/api/senders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'S1',
+        email: 's1@example.com',
+        providerPreset: 'custom',
+        smtpHost: 'smtp.example.com',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: 's1@example.com',
+        smtpPass: 'secret',
+        dailyLimit: 50,
+        minDelaySec: 1,
+        maxDelaySec: 1,
+      }),
+    }).then((r) => r.json());
+
+    const fd1 = new FormData();
+    fd1.append('listName', 'One');
+    fd1.append('rawText', 'a@example.com');
+    fd1.append('filename', 'one.txt');
+    const l1 = await fetch(`${baseUrl}/api/lists/import`, { method: 'POST', body: fd1 }).then((r) =>
+      r.json()
+    );
+
+    const fd2 = new FormData();
+    fd2.append('listName', 'Two');
+    fd2.append('rawText', 'b@example.com\nc@example.com');
+    fd2.append('filename', 'two.txt');
+    const l2 = await fetch(`${baseUrl}/api/lists/import`, { method: 'POST', body: fd2 }).then((r) =>
+      r.json()
+    );
+
+    // 1. Create draft campaign with list 1, then edit draft to use list 2 and new subject
+    const draft = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Draft Camp',
+        listId: l1.list.id,
+        subjectTemplate: 'Old Subject',
+        bodyTextTemplate: 'Old Body',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'none',
+        protectedTokens: [],
+        senderIds: [],
+        includeUnsubscribe: false,
+        startImmediately: false,
+      }),
+    }).then((r) => r.json());
+    assert.equal(draft.totalJobs, 1);
+
+    const updatedDraft = await fetch(`${baseUrl}/api/campaigns/${draft.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Edited Draft',
+        listId: l2.list.id,
+        subjectTemplate: 'Updated Subject',
+        bodyTextTemplate: 'Updated Body',
+        senderIds: [sender.id],
+      }),
+    }).then((r) => r.json());
+    assert.equal(updatedDraft.name, 'Edited Draft');
+    assert.equal(updatedDraft.totalJobs, 2);
+    assert.equal(updatedDraft.pendingCount, 2);
+    assert.deepEqual(updatedDraft.senderIds, [sender.id]);
+
+    // 2. Start campaign (sends 1 email), pause it, verify running edit is blocked, paused edit updates remaining
+    await fetch(`${baseUrl}/api/campaigns/${draft.id}/start`, { method: 'POST' });
+    await worker.waitForIdle();
+    await fetch(`${baseUrl}/api/campaigns/${draft.id}/pause`, { method: 'POST' });
+
+    const badListChange = await fetch(`${baseUrl}/api/campaigns/${draft.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ listId: l1.list.id }),
+    });
+    assert.equal(badListChange.status, 400);
+
+    const resumedAfterEdit = await fetch(`${baseUrl}/api/campaigns/${draft.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subjectTemplate: 'Fixed Typo Subject',
+        bodyTextTemplate: 'Fixed Body',
+        startImmediately: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(resumedAfterEdit.status, 'running');
+
+    // Wait past 1s sender cooldown and send the 2nd pending email
+    await new Promise((r) => setTimeout(r, 1150));
+    await worker.tick();
+    await worker.waitForIdle();
+
+    assert.equal(transport.sentMessages.length, 2);
+    assert.equal(transport.sentMessages[0].subject, 'Updated Subject');
+    assert.equal(transport.sentMessages[1].subject, 'Fixed Typo Subject');
+
+    const completedEdit = await fetch(`${baseUrl}/api/campaigns/${draft.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subjectTemplate: 'Too Late' }),
+    });
+    assert.equal(completedEdit.status, 400);
+  } finally {
+    worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});

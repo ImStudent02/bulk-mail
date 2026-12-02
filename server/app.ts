@@ -8,6 +8,7 @@ import {
   AIMode,
   AttachmentRef,
   CampaignCreateInput,
+  CampaignUpdateInput,
   SenderUpsertInput,
 } from '../shared/types';
 import { createAIProvider, prepareEmailContent } from './ai/providers';
@@ -599,6 +600,83 @@ export function createApp(deps: AppDependencies): Express {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to create campaign',
+      });
+    }
+  });
+
+  app.put('/api/campaigns/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+
+    const existing = db.getCampaign(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+
+    try {
+      const body = req.body as CampaignUpdateInput;
+      const bodyText =
+        body.bodyTextTemplate !== undefined
+          ? String(body.bodyTextTemplate).trim()
+          : existing.bodyTextTemplate;
+      const bodyHtml =
+        body.bodyHtmlTemplate !== undefined
+          ? String(body.bodyHtmlTemplate).trim() || textToCleanHtml(bodyText)
+          : existing.bodyHtmlTemplate;
+
+      if (!bodyText && !bodyHtml) {
+        res.status(400).json({ error: 'Email body cannot be empty.' });
+        return;
+      }
+
+      const nextAttachments = Array.isArray(body.attachments)
+        ? (body.attachments as AttachmentRef[])
+        : existing.attachments;
+      resolveAttachmentFiles(nextAttachments, uploadsDir);
+
+      const updated = db.updateCampaign(id, {
+        ...body,
+        name: body.name !== undefined ? String(body.name) : existing.name,
+        listId: body.listId !== undefined ? Number(body.listId) : existing.listId,
+        subjectTemplate:
+          body.subjectTemplate !== undefined
+            ? String(body.subjectTemplate)
+            : existing.subjectTemplate,
+        bodyHtmlTemplate: bodyHtml,
+        bodyTextTemplate: bodyText,
+        senderIds: Array.isArray(body.senderIds)
+          ? body.senderIds.map(Number)
+          : existing.senderIds,
+        attachments: nextAttachments,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Campaign not found' });
+        return;
+      }
+
+      const removedAttachments = existing.attachments.filter(
+        (prev) => !nextAttachments.some((next) => next.storedName === prev.storedName)
+      );
+      if (removedAttachments.length > 0) {
+        removeUnreferencedAttachments(
+          removedAttachments,
+          db.getReferencedAttachmentStoredNames(),
+          uploadsDir
+        );
+      }
+
+      if (updated.status === 'running') {
+        void worker.tick();
+      }
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update campaign',
       });
     }
   });
