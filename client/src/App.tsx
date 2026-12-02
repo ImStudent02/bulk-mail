@@ -497,6 +497,7 @@ export const App: React.FC = () => {
                     setActiveTab('campaigns');
                   }}
                   onGoSenders={() => setActiveTab('senders')}
+                  onGoSettings={() => setActiveTab('ai')}
                   onToast={showToast}
                 />
               )}

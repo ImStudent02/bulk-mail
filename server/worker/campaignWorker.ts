@@ -201,6 +201,7 @@ export class CampaignWorker {
           variables: job.variables,
           recipientEmail: job.recipientEmail,
           protectedTokens: campaign.protectedTokens,
+          variants: campaign.variants,
           aiMode: campaign.aiMode,
           aiConfig,
           includeUnsubscribe: campaign.includeUnsubscribe,

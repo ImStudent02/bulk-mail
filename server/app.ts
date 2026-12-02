@@ -11,9 +11,15 @@ import {
   AttachmentRef,
   CampaignCreateInput,
   CampaignUpdateInput,
+  CampaignVariant,
   SenderUpsertInput,
 } from '../shared/types';
-import { createAIProvider, prepareEmailContent } from './ai/providers';
+import { LocalLlamaManager } from './ai/llamaManager';
+import {
+  createAIProvider,
+  generateVariantPool,
+  prepareEmailContent,
+} from './ai/providers';
 import {
   createSessionToken,
   extractSessionCookie,
@@ -47,6 +53,7 @@ export interface AppDependencies {
   port: number;
   clientDistDir?: string;
   uploadsDir?: string;
+  llamaManager?: LocalLlamaManager;
 }
 
 function parseIdParam(raw: unknown): number | null {
@@ -57,6 +64,7 @@ function parseIdParam(raw: unknown): number | null {
 export function createApp(deps: AppDependencies): Express {
   const { db, transport, worker, port } = deps;
   const uploadsDir = deps.uploadsDir || path.resolve(process.cwd(), 'uploads');
+  const llamaManager = deps.llamaManager ?? new LocalLlamaManager();
   const sessionSecret = db.getOrCreateSessionSecret();
   const app = express();
 
@@ -686,6 +694,7 @@ export function createApp(deps: AppDependencies): Express {
         bodyTextTemplate,
         aiMode,
         protectedTokens,
+        variants,
         sampleVariables,
         recipientEmail,
         includeUnsubscribe,
@@ -702,6 +711,9 @@ export function createApp(deps: AppDependencies): Express {
       const tokens = Array.isArray(protectedTokens)
         ? protectedTokens.map(String)
         : [];
+      const variantList = Array.isArray(variants)
+        ? (variants as CampaignVariant[])
+        : [];
 
       const previews = [];
       for (let i = 0; i < sampleCount; i++) {
@@ -712,6 +724,7 @@ export function createApp(deps: AppDependencies): Express {
           variables: baseVars,
           recipientEmail: String(recipientEmail || 'preview@example.com'),
           protectedTokens: tokens,
+          variants: variantList,
           aiMode: mode,
           aiConfig,
           includeUnsubscribe: Boolean(includeUnsubscribe),
@@ -725,6 +738,98 @@ export function createApp(deps: AppDependencies): Express {
         error: err instanceof Error ? err.message : 'Preview generation failed',
       });
     }
+  });
+
+  app.post('/api/ai/generate-variants', async (req, res) => {
+    try {
+      const {
+        subjectTemplate,
+        bodyHtmlTemplate,
+        bodyTextTemplate,
+        protectedTokens,
+        listId,
+        generatorMode,
+        count,
+      } = req.body ?? {};
+
+      const aiConfig = db.getInternalAIConfig();
+      const list = listId ? db.getRecipientList(Number(listId)) : null;
+      const variants = await generateVariantPool({
+        subjectTemplate: String(subjectTemplate ?? ''),
+        bodyHtmlTemplate: String(bodyHtmlTemplate ?? ''),
+        bodyTextTemplate: String(bodyTextTemplate ?? ''),
+        protectedTokens: Array.isArray(protectedTokens)
+          ? protectedTokens.map(String)
+          : [],
+        availableColumns: list?.columns ?? [],
+        aiConfig,
+        generatorMode:
+          generatorMode === 'spintax' ||
+          generatorMode === 'ollama' ||
+          generatorMode === 'openai_compatible'
+            ? generatorMode
+            : undefined,
+        count: Number(count) || 5,
+      });
+
+      res.json({ variants });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to generate campaign variants',
+      });
+    }
+  });
+
+  // -------------------- Local llama.cpp Server Manager --------------------
+
+  app.get('/api/ai/llama/status', (_req, res) => {
+    res.json(llamaManager.getStatus());
+  });
+
+  app.post('/api/ai/llama/start', async (req, res) => {
+    try {
+      const { modelRelativePath, port: llamaPort, ctxSize, threads, autoApplyConfig } =
+        req.body ?? {};
+      const status = await llamaManager.start({
+        modelRelativePath:
+          typeof modelRelativePath === 'string' && modelRelativePath.trim()
+            ? modelRelativePath.trim()
+            : undefined,
+        port: llamaPort ? Number(llamaPort) : undefined,
+        ctxSize: ctxSize ? Number(ctxSize) : undefined,
+        threads: threads ? Number(threads) : undefined,
+      });
+
+      let aiConfig = db.getPublicAIConfig();
+      if (autoApplyConfig !== false) {
+        const modelName = status.activeModel
+          ? path.basename(status.activeModel)
+          : 'local-model';
+        aiConfig = db.updateAIConfig({
+          mode: 'openai_compatible',
+          providerName: 'Local llama.cpp',
+          endpointUrl: status.endpointUrl,
+          model: modelName,
+          clearApiKey: true,
+        });
+      }
+
+      res.json({ status, aiConfig });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to start local llama-server',
+        status: llamaManager.getStatus(),
+      });
+    }
+  });
+
+  app.post('/api/ai/llama/stop', async (_req, res) => {
+    const status = await llamaManager.stop();
+    res.json({ status });
   });
 
   // -------------------- Campaigns & Queue Control --------------------
@@ -778,6 +883,23 @@ export function createApp(deps: AppDependencies): Express {
         : [];
       resolveAttachmentFiles(attachments, uploadsDir);
 
+      const variants = Array.isArray(body.variants)
+        ? (body.variants as CampaignVariant[])
+        : [];
+      const aiMode = body.aiMode ?? 'none';
+
+      if (
+        body.startImmediately &&
+        aiMode === 'variant_pool' &&
+        variants.filter((v) => v.approved).length === 0
+      ) {
+        res.status(400).json({
+          error:
+            'Variant Pool mode requires at least 1 approved variant before starting.',
+        });
+        return;
+      }
+
       const created = db.createCampaign({
         name: body.name,
         listId: Number(body.listId),
@@ -785,8 +907,9 @@ export function createApp(deps: AppDependencies): Express {
         bodyHtmlTemplate: bodyHtml,
         bodyTextTemplate: bodyText,
         bodySourceType: body.bodySourceType ?? 'editor',
-        aiMode: body.aiMode ?? 'none',
+        aiMode,
         protectedTokens: Array.isArray(body.protectedTokens) ? body.protectedTokens : [],
+        variants,
         senderIds: Array.isArray(body.senderIds) ? body.senderIds.map(Number) : [],
         attachments,
         includeUnsubscribe: body.includeUnsubscribe ?? true,
@@ -842,6 +965,23 @@ export function createApp(deps: AppDependencies): Express {
         : existing.attachments;
       resolveAttachmentFiles(nextAttachments, uploadsDir);
 
+      const nextVariants = Array.isArray(body.variants)
+        ? (body.variants as CampaignVariant[])
+        : existing.variants;
+      const nextAiMode = body.aiMode ?? existing.aiMode;
+
+      if (
+        body.startImmediately &&
+        nextAiMode === 'variant_pool' &&
+        nextVariants.filter((v) => v.approved).length === 0
+      ) {
+        res.status(400).json({
+          error:
+            'Variant Pool mode requires at least 1 approved variant before starting.',
+        });
+        return;
+      }
+
       const updated = db.updateCampaign(id, {
         ...body,
         name: body.name !== undefined ? String(body.name) : existing.name,
@@ -852,6 +992,8 @@ export function createApp(deps: AppDependencies): Express {
             : existing.subjectTemplate,
         bodyHtmlTemplate: bodyHtml,
         bodyTextTemplate: bodyText,
+        aiMode: nextAiMode,
+        variants: nextVariants,
         senderIds: Array.isArray(body.senderIds)
           ? body.senderIds.map(Number)
           : existing.senderIds,
@@ -891,6 +1033,20 @@ export function createApp(deps: AppDependencies): Express {
       res.status(400).json({ error: 'Invalid campaign ID' });
       return;
     }
+    const existing = db.getCampaign(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    if (
+      existing.aiMode === 'variant_pool' &&
+      existing.variants.filter((v) => v.approved).length === 0
+    ) {
+      res.status(400).json({
+        error: 'Approve at least 1 variant before starting this Variant Pool campaign.',
+      });
+      return;
+    }
     const updated = db.setCampaignStatus(id, 'running');
     if (!updated) {
       res.status(404).json({ error: 'Campaign not found' });
@@ -918,6 +1074,20 @@ export function createApp(deps: AppDependencies): Express {
     const id = parseIdParam(req.params.id);
     if (!id) {
       res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const existing = db.getCampaign(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    if (
+      existing.aiMode === 'variant_pool' &&
+      existing.variants.filter((v) => v.approved).length === 0
+    ) {
+      res.status(400).json({
+        error: 'Approve at least 1 variant before resuming this Variant Pool campaign.',
+      });
       return;
     }
     const updated = db.setCampaignStatus(id, 'running');
@@ -968,6 +1138,7 @@ export function createApp(deps: AppDependencies): Express {
         bodyTextTemplate,
         aiMode,
         protectedTokens,
+        variants,
         sampleVariables,
         includeUnsubscribe,
         attachments,
@@ -992,6 +1163,7 @@ export function createApp(deps: AppDependencies): Express {
         variables: (sampleVariables ?? { name: 'Test User' }) as Record<string, string>,
         recipientEmail: String(testEmail),
         protectedTokens: Array.isArray(protectedTokens) ? protectedTokens.map(String) : [],
+        variants: Array.isArray(variants) ? (variants as CampaignVariant[]) : [],
         aiMode: (aiMode ?? 'none') as AIMode,
         aiConfig,
         includeUnsubscribe: Boolean(includeUnsubscribe),

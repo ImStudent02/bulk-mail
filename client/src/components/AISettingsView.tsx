@@ -3,17 +3,26 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  HardDrive,
   Laptop,
   Lock,
+  Play,
   QrCode,
+  RefreshCw,
   Save,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Square,
   Wand2,
   Wifi,
 } from 'lucide-react';
-import type { AIConfigDTO, AIMode, SystemStatusDTO } from '../../../shared/types';
+import type {
+  AIConfigDTO,
+  AIMode,
+  LocalLlamaStatusDTO,
+  SystemStatusDTO,
+} from '../../../shared/types';
 import { api, PreviewOutputItem } from '../api';
 import { copyTextToClipboard } from '../utils/clipboard';
 
@@ -68,6 +77,29 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [qrSvg, setQrSvg] = useState<string>('');
   const [newPasscode, setNewPasscode] = useState('');
   const [savingPasscode, setSavingPasscode] = useState(false);
+
+  // Local llama.cpp GGUF server manager
+  const [llamaStatus, setLlamaStatus] = useState<LocalLlamaStatusDTO | null>(null);
+  const [selectedGguf, setSelectedGguf] = useState('');
+  const [llamaPort, setLlamaPort] = useState(8081);
+  const [llamaBusy, setLlamaBusy] = useState(false);
+
+  const loadLlamaStatus = async () => {
+    try {
+      const s = await api.getLlamaStatus();
+      setLlamaStatus(s);
+      setLlamaPort(s.port);
+      if (!selectedGguf && s.models.length > 0) {
+        setSelectedGguf(s.models[0].relativePath);
+      }
+    } catch {
+      // Ignore if locked or unavailable
+    }
+  };
+
+  useEffect(() => {
+    void loadLlamaStatus();
+  }, []);
 
   useEffect(() => {
     const first =
@@ -160,8 +192,17 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     }
   };
 
-  const applyOpenAIPreset = (preset: 'groq' | 'gemini' | 'lmstudio') => {
-    if (preset === 'groq') {
+  const applyOpenAIPreset = (preset: 'llamacpp' | 'groq' | 'gemini' | 'lmstudio') => {
+    if (preset === 'llamacpp') {
+      setProviderName('Local llama.cpp');
+      setEndpointUrl(`http://127.0.0.1:${llamaPort || 8081}/v1`);
+      setModel(
+        selectedGguf ||
+          llamaStatus?.activeModel ||
+          llamaStatus?.models?.[0]?.filename ||
+          'local-model'
+      );
+    } else if (preset === 'groq') {
       setProviderName('Groq Free Tier');
       setEndpointUrl('https://api.groq.com/openai/v1');
       setModel('llama-3.3-70b-versatile');
@@ -173,6 +214,46 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
       setProviderName('LM Studio (Local)');
       setEndpointUrl('http://localhost:1234/v1');
       setModel('local-model');
+    }
+  };
+
+  const handleStartLlama = async () => {
+    setLlamaBusy(true);
+    try {
+      const res = await api.startLlama({
+        modelRelativePath: selectedGguf || undefined,
+        port: llamaPort || 8081,
+        autoApplyConfig: true,
+      });
+      setLlamaStatus(res.status);
+      setMode(res.aiConfig.mode);
+      setProviderName(res.aiConfig.providerName);
+      setEndpointUrl(res.aiConfig.endpointUrl);
+      setModel(res.aiConfig.model);
+      setTestResult({
+        ok: true,
+        message: `Local llama.cpp started (${res.aiConfig.model}) and connected cleanly at ${res.status.endpointUrl}!`,
+      });
+      await onRefresh();
+      onToast(`Local model server started (${res.aiConfig.model}).`);
+    } catch (err) {
+      await loadLlamaStatus();
+      onToast(err instanceof Error ? err.message : 'Failed to start llama-server', 'error');
+    } finally {
+      setLlamaBusy(false);
+    }
+  };
+
+  const handleStopLlama = async () => {
+    setLlamaBusy(true);
+    try {
+      const res = await api.stopLlama();
+      setLlamaStatus(res.status);
+      onToast('Local llama-server stopped.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to stop server', 'error');
+    } finally {
+      setLlamaBusy(false);
     }
   };
 
@@ -399,6 +480,133 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
         </form>
       </div>
 
+      {/* Local llama.cpp GGUF Server Card */}
+      <div className="rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50/70 to-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+              <HardDrive className="h-5 w-5 text-emerald-600" />
+              Local GGUF Model Server (llama.cpp — Free Offline AI)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600 sm:text-sm">
+              Drop `.gguf` models inside <code className="font-mono">ai-models/</code> to generate
+              email variants locally with zero API fees.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${
+                llamaStatus?.running
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  llamaStatus?.running ? 'bg-emerald-500' : 'bg-slate-400'
+                }`}
+              />
+              {llamaStatus?.running
+                ? `Running (Port ${llamaStatus.port})`
+                : 'Stopped'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadLlamaStatus()}
+              title="Refresh models & status"
+              className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-3 space-y-3">
+          {!llamaStatus?.binaryFound && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              <strong>llama-server not detected in PATH.</strong> Install{' '}
+              <code className="font-mono">llama.cpp</code> (e.g.{' '}
+              <code className="font-mono">winget install ggml.llamacpp</code>) or set{' '}
+              <code className="font-mono">LLAMA_SERVER_PATH</code>.
+            </div>
+          )}
+
+          {llamaStatus && llamaStatus.models.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-3 text-xs text-slate-600">
+              No <code className="font-mono">.gguf</code> files found in{' '}
+              <code className="font-mono">{llamaStatus.modelsDir}</code>.
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Local GGUF Model (<code className="font-mono">ai-models/</code>)
+                </label>
+                <select
+                  value={selectedGguf}
+                  disabled={llamaBusy || llamaStatus?.running}
+                  onChange={(e) => setSelectedGguf(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium disabled:bg-slate-100"
+                >
+                  {(llamaStatus?.models ?? []).map((m) => (
+                    <option key={m.relativePath} value={m.relativePath}>
+                      {m.relativePath} ({(m.sizeBytes / (1024 ** 3)).toFixed(2)} GB)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="w-full sm:w-28">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Local Port
+                </label>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  disabled={llamaBusy || llamaStatus?.running}
+                  value={llamaPort}
+                  onChange={(e) => setLlamaPort(Number(e.target.value) || 8081)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs disabled:bg-slate-100"
+                />
+              </div>
+              <div className="flex gap-2">
+                {!llamaStatus?.running ? (
+                  <button
+                    type="button"
+                    disabled={
+                      llamaBusy ||
+                      !llamaStatus?.binaryFound ||
+                      (llamaStatus?.models.length ?? 0) === 0
+                    }
+                    onClick={() => void handleStartLlama()}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {llamaBusy ? 'Loading Model...' : 'Start & Connect Server'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={llamaBusy}
+                    onClick={() => void handleStopLlama()}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Stop Server
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {llamaStatus?.lastError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+              {llamaStatus.lastError}
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Pluggable AI Config */}
       <form
         onSubmit={handleSave}
@@ -461,6 +669,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                 <span className="text-xs font-semibold text-slate-600">
                   Quick Presets:
                 </span>
+                <button
+                  type="button"
+                  onClick={() => applyOpenAIPreset('llamacpp')}
+                  className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
+                >
+                  Local llama.cpp (8081)
+                </button>
                 <button
                   type="button"
                   onClick={() => applyOpenAIPreset('groq')}

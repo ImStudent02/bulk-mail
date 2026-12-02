@@ -13,7 +13,43 @@ export type SenderStatus =
   | 'limit_reached'
   | 'error';
 
-export type AIMode = 'none' | 'spintax' | 'ollama' | 'openai_compatible';
+export type AIMode =
+  | 'none'
+  | 'spintax'
+  | 'ollama'
+  | 'openai_compatible'
+  | 'variant_pool';
+
+export interface CampaignVariant {
+  id: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string;
+  approved: boolean;
+  source: string;
+  validationWarnings: string[];
+  createdAt: string;
+}
+
+export interface LocalModelFileDTO {
+  filename: string;
+  relativePath: string;
+  sizeBytes: number;
+}
+
+export interface LocalLlamaStatusDTO {
+  binaryFound: boolean;
+  binaryPath: string | null;
+  modelsDir: string;
+  models: LocalModelFileDTO[];
+  running: boolean;
+  pid: number | null;
+  port: number;
+  endpointUrl: string;
+  activeModel: string | null;
+  lastError: string | null;
+  logs: string[];
+}
 
 export type BodySourceType = 'editor' | 'html' | 'txt' | 'md' | 'docx';
 
@@ -196,6 +232,7 @@ export interface CampaignDTO {
   bodySourceType: BodySourceType;
   aiMode: AIMode;
   protectedTokens: string[];
+  variants: CampaignVariant[];
   senderIds: number[];
   attachments: AttachmentRef[];
   includeUnsubscribe: boolean;
@@ -223,6 +260,7 @@ export interface CampaignCreateInput {
   bodySourceType: BodySourceType;
   aiMode: AIMode;
   protectedTokens: string[];
+  variants?: CampaignVariant[];
   senderIds: number[];
   attachments?: AttachmentRef[];
   includeUnsubscribe: boolean;
@@ -242,6 +280,7 @@ export interface CampaignUpdateInput {
   bodySourceType?: BodySourceType;
   aiMode?: AIMode;
   protectedTokens?: string[];
+  variants?: CampaignVariant[];
   senderIds?: number[];
   attachments?: AttachmentRef[];
   includeUnsubscribe?: boolean;

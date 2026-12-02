@@ -1,4 +1,6 @@
-import { AIMode } from '../../shared/types';
+import crypto from 'node:crypto';
+import { validateCampaignVariant } from '../../shared/contentLint';
+import { AIMode, CampaignVariant } from '../../shared/types';
 import { InternalAIConfig } from '../db';
 import { htmlToPlainText, textToCleanHtml } from '../parsers/bodyParser';
 import {
@@ -15,6 +17,9 @@ export interface RewriteInput {
   bodyHtml: string;
   protectedTokens: string[];
   recipientEmail: string;
+  variationHint?: string;
+  avoidExamples?: string[];
+  strictTokens?: boolean;
 }
 
 export interface RewriteOutput {
@@ -36,14 +41,25 @@ function buildRewriteMessages(
   systemPrompt: string,
   subject: string,
   bodyText: string,
-  protectedTokens: string[]
+  protectedTokens: string[],
+  variationHint?: string,
+  avoidExamples?: string[]
 ) {
   const tokenBlock =
     protectedTokens.length > 0
-      ? `\nPROTECTED TOKENS (MUST appear verbatim):\n${protectedTokens.map((t) => `- ${t}`).join('\n')}`
+      ? `\nPROTECTED TOKENS & PLACEHOLDERS (MUST appear verbatim):\n${protectedTokens.map((t) => `- ${t}`).join('\n')}`
       : '';
 
-  const userPrompt = `Rewrite the email subject and body below so the wording is fresh and natural while preserving the exact core insight, offer, numbers, dates, and links.${tokenBlock}
+  const diversityBlock = variationHint
+    ? `\nVariation Direction: ${variationHint}\nIMPORTANT: Meaningfully rephrase sentences, openings, and transitions so this reads fresh rather than copying the original word-for-word.`
+    : '';
+
+  const avoidBlock =
+    avoidExamples && avoidExamples.length > 0
+      ? `\nPreviously written variants (do NOT repeat these openings/phrasings):\n${avoidExamples.map((ex, i) => `${i + 1}. ${ex}`).join('\n')}`
+      : '';
+
+  const userPrompt = `Rewrite the email subject and body below so the wording is fresh and natural while preserving the exact core insight, offer, numbers, dates, template {{variables}}, and links.${tokenBlock}${diversityBlock}${avoidBlock}
 
 Return ONLY valid JSON with keys "subject" and "body" (no markdown fences, no extra commentary).
 
@@ -170,13 +186,15 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
       this.config.systemPrompt,
       input.subject,
       baseText,
-      input.protectedTokens
+      input.protectedTokens,
+      input.variationHint,
+      input.avoidExamples
     );
 
     const res = await fetch(`${this.baseUrl()}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(35000),
+      signal: AbortSignal.timeout(120000),
       body: JSON.stringify({
         model: this.config.model || 'llama3.2:3b',
         messages,
@@ -196,12 +214,14 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
       throw new Error('Ollama response did not contain valid JSON {subject, body}');
     }
 
-    const tokenCheck = verifyProtectedTokensIntact(
-      `${parsed.subject}\n${parsed.body}`,
-      input.protectedTokens
-    );
-    if (!tokenCheck.ok) {
-      throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
+    if (input.strictTokens !== false) {
+      const tokenCheck = verifyProtectedTokensIntact(
+        `${parsed.subject}\n${parsed.body}`,
+        input.protectedTokens
+      );
+      if (!tokenCheck.ok) {
+        throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
+      }
     }
 
     return {
@@ -256,7 +276,9 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
       this.config.systemPrompt,
       input.subject,
       baseText,
-      input.protectedTokens
+      input.protectedTokens,
+      input.variationHint,
+      input.avoidExamples
     );
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -267,7 +289,7 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
     const res = await fetch(`${this.baseUrl()}/chat/completions`, {
       method: 'POST',
       headers,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(120000),
       body: JSON.stringify({
         model: this.config.model || 'llama-3.3-70b-versatile',
         messages,
@@ -288,12 +310,14 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
       throw new Error('AI response did not return valid JSON {subject, body}');
     }
 
-    const tokenCheck = verifyProtectedTokensIntact(
-      `${parsed.subject}\n${parsed.body}`,
-      input.protectedTokens
-    );
-    if (!tokenCheck.ok) {
-      throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
+    if (input.strictTokens !== false) {
+      const tokenCheck = verifyProtectedTokensIntact(
+        `${parsed.subject}\n${parsed.body}`,
+        input.protectedTokens
+      );
+      if (!tokenCheck.ok) {
+        throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
+      }
     }
 
     return {
@@ -314,10 +338,160 @@ export function createAIProvider(mode: AIMode, config: InternalAIConfig): AIRewr
       return new OllamaRewriteProvider(config);
     case 'openai_compatible':
       return new OpenAICompatibleRewriteProvider(config);
+    case 'variant_pool':
     case 'none':
     default:
       return new NoneRewriteProvider();
   }
+}
+
+const VARIATION_ANGLES = [
+  'Warm conversational opening with a friendly, approachable voice',
+  'Concise & direct value-first structure in crisp sentences',
+  'Gentle curiosity or question hook leading smoothly into the offer',
+  'Helpful colleague reminder tone with natural transitions',
+  'Benefit-forward framing highlighting what the reader gains right away',
+  'Brief executive note — polite, polished, minimal fluff',
+  'Relaxed everyday tone with fresh opening and sign-off wording',
+  'Community/insider update phrasing keeping the core message tight',
+];
+
+function extractRawPlaceholders(text: string): string[] {
+  const matches = text.match(/\{\{[^}]+\}\}/g);
+  return matches ? Array.from(new Set(matches)) : [];
+}
+
+function normalizeCompare(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+export async function generateVariantPool(params: {
+  subjectTemplate: string;
+  bodyHtmlTemplate: string;
+  bodyTextTemplate: string;
+  protectedTokens: string[];
+  availableColumns?: string[];
+  aiConfig: InternalAIConfig;
+  generatorMode?: 'spintax' | 'ollama' | 'openai_compatible';
+  count: number;
+}): Promise<CampaignVariant[]> {
+  const targetCount = Math.min(20, Math.max(1, Math.round(params.count || 5)));
+  const effectiveMode =
+    params.generatorMode ??
+    (params.aiConfig.mode === 'ollama' ||
+    params.aiConfig.mode === 'openai_compatible' ||
+    params.aiConfig.mode === 'spintax'
+      ? params.aiConfig.mode
+      : null);
+
+  if (!effectiveMode) {
+    throw new Error(
+      'No AI provider or Spintax configured. Connect Local llama.cpp, Ollama, or an OpenAI-Compatible API in AI & LAN Setup first (or add manual variants).'
+    );
+  }
+
+  const baseText =
+    params.bodyTextTemplate.trim() || htmlToPlainText(params.bodyHtmlTemplate);
+  const baseSubject = params.subjectTemplate.trim();
+  const baseHtml = params.bodyHtmlTemplate.trim();
+
+  if (!baseSubject || !baseText) {
+    throw new Error('Write or upload a Subject and Email Body before generating variants.');
+  }
+
+  const placeholders = extractRawPlaceholders(`${baseSubject}\n${baseText}`);
+  const promptProtectedTokens = Array.from(
+    new Set([
+      ...collectProtectedTokens(baseSubject, baseText, params.protectedTokens),
+      ...placeholders,
+    ])
+  );
+
+  const provider = createAIProvider(effectiveMode, params.aiConfig);
+  const variants: CampaignVariant[] = [];
+  const seenSignatures = new Set<string>([
+    normalizeCompare(`${baseSubject}\n${baseText}`),
+  ]);
+  const avoidExamples: string[] = [];
+
+  for (let i = 0; i < targetCount; i++) {
+    let bestRewrite: RewriteOutput | null = null;
+    let bestWarnings: string[] = [];
+    const maxAttempts = effectiveMode === 'spintax' ? 4 : 2;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const angle = VARIATION_ANGLES[(i + attempt) % VARIATION_ANGLES.length];
+      const rewrite = await provider.rewrite({
+        subject: baseSubject,
+        bodyText: baseText,
+        bodyHtml: baseHtml,
+        protectedTokens: promptProtectedTokens,
+        recipientEmail: 'variant@pool',
+        variationHint:
+          effectiveMode === 'spintax'
+            ? undefined
+            : `${angle} (Variant ${i + 1} of ${targetCount})`,
+        avoidExamples: effectiveMode === 'spintax' ? undefined : avoidExamples.slice(-5),
+        strictTokens: false,
+      });
+
+      const sig = normalizeCompare(`${rewrite.subject}\n${rewrite.bodyText}`);
+      const warnings = validateCampaignVariant({
+        variantSubject: rewrite.subject,
+        variantBodyText: rewrite.bodyText,
+        variantBodyHtml: rewrite.bodyHtml,
+        baseSubject,
+        baseBodyText: baseText,
+        baseBodyHtml: baseHtml,
+        protectedTokens: params.protectedTokens,
+        availableColumns: params.availableColumns,
+      });
+
+      bestRewrite = rewrite;
+      bestWarnings = warnings;
+
+      const isDuplicate = seenSignatures.has(sig);
+      if (!isDuplicate && warnings.length === 0) {
+        break;
+      }
+    }
+
+    if (!bestRewrite) continue;
+
+    const finalSig = normalizeCompare(`${bestRewrite.subject}\n${bestRewrite.bodyText}`);
+    if (seenSignatures.has(finalSig)) {
+      if (effectiveMode === 'spintax') {
+        // Spintax combinations may be exhausted cleanly
+        continue;
+      }
+      bestWarnings = [
+        ...bestWarnings,
+        'Identical to the base message or another variant — edit or delete before approving.',
+      ];
+    } else {
+      seenSignatures.add(finalSig);
+    }
+
+    avoidExamples.push(
+      `Subject: "${bestRewrite.subject}" | Opening: "${bestRewrite.bodyText.slice(0, 90).replace(/\s+/g, ' ')}"`
+    );
+
+    variants.push({
+      id: crypto.randomUUID(),
+      subject: bestRewrite.subject,
+      bodyText: bestRewrite.bodyText,
+      bodyHtml:
+        effectiveMode === 'spintax' && bestRewrite.bodyHtml
+          ? bestRewrite.bodyHtml
+          : '',
+      approved: bestWarnings.length === 0,
+      source: bestRewrite.providerLabel,
+      validationWarnings: bestWarnings,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  return variants;
 }
 
 export async function prepareEmailContent(params: {
@@ -327,12 +501,92 @@ export async function prepareEmailContent(params: {
   variables: Record<string, string>;
   recipientEmail: string;
   protectedTokens: string[];
+  variants?: CampaignVariant[];
   aiMode: AIMode;
   aiConfig: InternalAIConfig;
   includeUnsubscribe: boolean;
   unsubscribeBaseUrl?: string;
+  rng?: () => number;
 }): Promise<RewriteOutput> {
   const vars = { email: params.recipientEmail, ...params.variables };
+
+  if (params.aiMode === 'variant_pool') {
+    const approved = (params.variants ?? []).filter(
+      (v) =>
+        v.approved &&
+        (v.subject.trim() !== '' ||
+          v.bodyText.trim() !== '' ||
+          v.bodyHtml.trim() !== '')
+    );
+
+    let output: RewriteOutput;
+    if (approved.length > 0) {
+      const rand = params.rng ?? Math.random;
+      const idx = Math.min(
+        approved.length - 1,
+        Math.max(0, Math.floor(rand() * approved.length))
+      );
+      const chosen = approved[idx];
+      const subj = resolveSpintax(
+        interpolateVariables(chosen.subject, vars),
+        params.rng
+      ).trim();
+      const text = resolveSpintax(
+        interpolateVariables(chosen.bodyText, vars),
+        params.rng
+      ).trim();
+      const htmlResolved = resolveSpintax(
+        interpolateVariables(chosen.bodyHtml, vars),
+        params.rng
+      ).trim();
+      const finalText = text || htmlToPlainText(htmlResolved);
+      output = {
+        subject: subj,
+        bodyText: finalText,
+        bodyHtml: htmlResolved || textToCleanHtml(finalText),
+        providerLabel: `variant-pool:#${idx + 1}/${approved.length} (${chosen.source || 'pool'})`,
+        fallbackUsed: false,
+      };
+    } else {
+      if (!params.aiConfig.fallbackToTemplate) {
+        throw new Error('No approved variants found in campaign pool.');
+      }
+      const fallbackSubj = resolveSpintax(
+        interpolateVariables(params.subjectTemplate, vars),
+        params.rng
+      ).trim();
+      const fallbackHtml = resolveSpintax(
+        interpolateVariables(params.bodyHtmlTemplate, vars),
+        params.rng
+      ).trim();
+      const fallbackText =
+        resolveSpintax(
+          interpolateVariables(params.bodyTextTemplate, vars),
+          params.rng
+        ).trim() || htmlToPlainText(fallbackHtml);
+      output = {
+        subject: fallbackSubj,
+        bodyText: fallbackText,
+        bodyHtml: fallbackHtml || textToCleanHtml(fallbackText),
+        providerLabel: 'fallback(variant_pool->template)',
+        fallbackUsed: true,
+        note: 'No approved variants in pool; used base template.',
+      };
+    }
+
+    if (params.includeUnsubscribe) {
+      const withFooter = appendUnsubscribeFooter(
+        output.bodyHtml,
+        output.bodyText,
+        params.recipientEmail,
+        params.unsubscribeBaseUrl
+      );
+      output.bodyHtml = withFooter.html;
+      output.bodyText = withFooter.text;
+    }
+
+    return output;
+  }
 
   const interpolatedSubject = interpolateVariables(params.subjectTemplate, vars);
   const interpolatedHtml = interpolateVariables(params.bodyHtmlTemplate, vars);

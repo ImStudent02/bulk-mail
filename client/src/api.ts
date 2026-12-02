@@ -8,9 +8,11 @@ import type {
   CampaignDTO,
   CampaignJobDTO,
   CampaignUpdateInput,
+  CampaignVariant,
   ContentLintWarning,
   DnsCheckResult,
   ImapSyncResult,
+  LocalLlamaStatusDTO,
   ParsedEmailBody,
   ParsedListPreview,
   RecipientListSummary,
@@ -232,6 +234,7 @@ export const api = {
     bodyTextTemplate: string;
     aiMode: AIMode;
     protectedTokens: string[];
+    variants?: CampaignVariant[];
     sampleVariables: Record<string, string>;
     recipientEmail?: string;
     includeUnsubscribe: boolean;
@@ -240,6 +243,38 @@ export const api = {
     apiFetch<{ previews: PreviewOutputItem[] }>('/api/ai/preview', {
       method: 'POST',
       body: JSON.stringify(input),
+    }),
+  generateVariants: (input: {
+    subjectTemplate: string;
+    bodyHtmlTemplate: string;
+    bodyTextTemplate: string;
+    protectedTokens: string[];
+    listId?: number;
+    generatorMode?: 'spintax' | 'ollama' | 'openai_compatible';
+    count?: number;
+  }) =>
+    apiFetch<{ variants: CampaignVariant[] }>('/api/ai/generate-variants', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  getLlamaStatus: () => apiFetch<LocalLlamaStatusDTO>('/api/ai/llama/status'),
+  startLlama: (input?: {
+    modelRelativePath?: string;
+    port?: number;
+    ctxSize?: number;
+    threads?: number;
+    autoApplyConfig?: boolean;
+  }) =>
+    apiFetch<{ status: LocalLlamaStatusDTO; aiConfig: AIConfigDTO }>(
+      '/api/ai/llama/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(input ?? {}),
+      }
+    ),
+  stopLlama: () =>
+    apiFetch<{ status: LocalLlamaStatusDTO }>('/api/ai/llama/stop', {
+      method: 'POST',
     }),
 
   // Campaigns
@@ -276,6 +311,7 @@ export const api = {
     bodyTextTemplate: string;
     aiMode: AIMode;
     protectedTokens: string[];
+    variants?: CampaignVariant[];
     sampleVariables: Record<string, string>;
     includeUnsubscribe: boolean;
     attachments?: AttachmentRef[];

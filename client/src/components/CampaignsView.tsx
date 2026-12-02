@@ -284,7 +284,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         {c.status}
                       </span>
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                        AI: {c.aiMode}
+                        {c.aiMode === 'variant_pool'
+                          ? `Variant Pool (${c.variants.filter((v) => v.approved).length} approved)`
+                          : `AI: ${c.aiMode}`}
                       </span>
                       {c.attachments.length > 0 && (
                         <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">

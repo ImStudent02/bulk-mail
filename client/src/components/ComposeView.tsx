@@ -6,9 +6,11 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Eye,
   FileSpreadsheet,
   FileText,
+  Layers,
   Mail,
   Paperclip,
   Play,
@@ -17,18 +19,21 @@ import {
   Send,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  Trash2,
   Upload,
   Users,
   Wand2,
   X,
 } from 'lucide-react';
-import { lintCampaignContent } from '../../../shared/contentLint';
+import { lintCampaignContent, validateCampaignVariant } from '../../../shared/contentLint';
 import type {
   AIConfigDTO,
   AIMode,
   AttachmentRef,
   BodySourceType,
   CampaignDTO,
+  CampaignVariant,
   RecipientListSummary,
   SenderDTO,
   SenderPresetInfo,
@@ -49,6 +54,7 @@ interface ComposeViewProps {
   onRefresh: () => Promise<void>;
   onCampaignCreated: () => void;
   onGoSenders: () => void;
+  onGoSettings?: () => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -65,6 +71,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   onRefresh,
   onCampaignCreated,
   onGoSenders,
+  onGoSettings,
   onToast,
 }) => {
   const enabledSenders = useMemo(() => senders.filter((s) => s.enabled), [senders]);
@@ -115,6 +122,15 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [sendWindowStart, setSendWindowStart] = useState('');
   const [sendWindowEnd, setSendWindowEnd] = useState('');
 
+  // Pre-Generated & Validated Variant Pool
+  const [variants, setVariants] = useState<CampaignVariant[]>([]);
+  const [showVariantPool, setShowVariantPool] = useState(false);
+  const [variantCount, setVariantCount] = useState(5);
+  const [variantGenSource, setVariantGenSource] = useState<
+    'auto' | 'spintax' | 'ollama' | 'openai_compatible'
+  >('auto');
+  const [generatingVariants, setGeneratingVariants] = useState(false);
+
   // Preview & Test Send
   const [previews, setPreviews] = useState<PreviewOutputItem[]>([]);
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -150,6 +166,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setAttachments(c.attachments ?? []);
     setAiMode(c.aiMode);
     setProtectedTokensRaw((c.protectedTokens ?? []).join(', '));
+    setVariants(c.variants ?? []);
+    setShowVariantPool((c.variants?.length ?? 0) > 0 || c.aiMode === 'variant_pool');
     setIncludeUnsubscribe(c.includeUnsubscribe);
     setDedupeDays(c.dedupeDays ?? 0);
     setSendWindowStart(c.sendWindowStart ?? '');
@@ -195,6 +213,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setEditTab('text');
     setAttachments([]);
     setProtectedTokensRaw('');
+    setVariants([]);
+    setShowVariantPool(false);
     setDedupeDays(0);
     setScheduledAtInput('');
     setSendWindowStart('');
@@ -392,6 +412,132 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     [attachments]
   );
 
+  // Live re-validation of every variant against current base {{variables}} and protected tokens
+  const validatedVariants = useMemo(
+    () =>
+      variants.map((v) => ({
+        ...v,
+        validationWarnings: validateCampaignVariant({
+          variantSubject: v.subject,
+          variantBodyText: v.bodyText,
+          variantBodyHtml: v.bodyHtml,
+          baseSubject: subject,
+          baseBodyText: bodyText,
+          baseBodyHtml: bodyHtml,
+          protectedTokens,
+          availableColumns: activeList?.columns ?? [],
+        }),
+      })),
+    [variants, subject, bodyText, bodyHtml, protectedTokens, activeList]
+  );
+
+  const approvedVariants = useMemo(
+    () => validatedVariants.filter((v) => v.approved),
+    [validatedVariants]
+  );
+
+  const handleGenerateVariantPool = async () => {
+    if (!subject.trim() || (!bodyText.trim() && !bodyHtml.trim())) {
+      onToast('Write or upload a Subject and Email Body first.', 'error');
+      return;
+    }
+    setGeneratingVariants(true);
+    try {
+      const res = await api.generateVariants({
+        subjectTemplate: subject,
+        bodyHtmlTemplate: bodyHtml,
+        bodyTextTemplate: bodyText,
+        protectedTokens,
+        listId: selectedListId || undefined,
+        generatorMode: variantGenSource === 'auto' ? undefined : variantGenSource,
+        count: variantCount,
+      });
+      if (res.variants.length === 0) {
+        onToast('No distinct new variants could be generated from this message.', 'error');
+        return;
+      }
+      setVariants((prev) => [...prev, ...res.variants]);
+      setShowVariantPool(true);
+      if (aiMode === 'none') {
+        setAiMode('variant_pool');
+      }
+      const validCount = res.variants.filter((v) => v.validationWarnings.length === 0).length;
+      onToast(
+        `Generated ${res.variants.length} variant${res.variants.length === 1 ? '' : 's'} (${validCount} passed validation). Review & approve before sending.`
+      );
+    } catch (err) {
+      onToast(
+        err instanceof Error ? err.message : 'Variant generation failed',
+        'error'
+      );
+    } finally {
+      setGeneratingVariants(false);
+    }
+  };
+
+  const handleAddManualVariant = () => {
+    const warnings = validateCampaignVariant({
+      variantSubject: subject,
+      variantBodyText: bodyText,
+      variantBodyHtml: bodyHtml,
+      baseSubject: subject,
+      baseBodyText: bodyText,
+      baseBodyHtml: bodyHtml,
+      protectedTokens,
+      availableColumns: activeList?.columns ?? [],
+    });
+    const newItem: CampaignVariant = {
+      id:
+        typeof crypto !== 'undefined' && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `var-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      subject,
+      bodyText,
+      bodyHtml: editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml,
+      approved: warnings.length === 0,
+      source: 'manual',
+      validationWarnings: warnings,
+      createdAt: new Date().toISOString(),
+    };
+    setVariants((prev) => [...prev, newItem]);
+    setShowVariantPool(true);
+    if (aiMode === 'none') {
+      setAiMode('variant_pool');
+    }
+  };
+
+  const handleUpdateVariant = (
+    id: string,
+    patch: Partial<Pick<CampaignVariant, 'subject' | 'bodyText' | 'approved'>>
+  ) => {
+    setVariants((prev) =>
+      prev.map((v) =>
+        v.id === id
+          ? {
+              ...v,
+              ...patch,
+              bodyHtml: patch.bodyText !== undefined ? '' : v.bodyHtml,
+            }
+          : v
+      )
+    );
+  };
+
+  const handleApproveAllValid = () => {
+    const validIds = new Set(
+      validatedVariants
+        .filter((v) => v.validationWarnings.length === 0)
+        .map((v) => v.id)
+    );
+    setVariants((prev) =>
+      prev.map((v) => ({
+        ...v,
+        approved: validIds.has(v.id) ? true : v.approved,
+      }))
+    );
+    onToast(`Approved ${validIds.size} validated variant(s).`);
+  };
+
   const insertToken = (snippet: string) => {
     setBodyText((prev) => `${prev}${prev.endsWith(' ') || prev === '' ? '' : ' '}${snippet}`);
   };
@@ -409,6 +555,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         bodyTextTemplate: bodyText,
         aiMode,
         protectedTokens,
+        variants: validatedVariants,
         sampleVariables: sampleVars,
         includeUnsubscribe,
         count: 2,
@@ -440,6 +587,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         bodyTextTemplate: bodyText,
         aiMode,
         protectedTokens,
+        variants: validatedVariants,
         sampleVariables: { name: 'Test User', company: 'Demo Co' },
         includeUnsubscribe,
         attachments,
@@ -477,6 +625,14 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       onToast('No active From email accounts. Add or enable one first.', 'error');
       return;
     }
+    if (startImmediately && aiMode === 'variant_pool' && approvedVariants.length === 0) {
+      onToast(
+        'Variant Pool mode is active — approve at least 1 variant before launching.',
+        'error'
+      );
+      setShowVariantPool(true);
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -500,6 +656,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           bodySourceType,
           aiMode,
           protectedTokens,
+          variants: validatedVariants,
           senderIds: resolvedSenderIds,
           attachments,
           includeUnsubscribe,
@@ -527,6 +684,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           bodySourceType,
           aiMode,
           protectedTokens,
+          variants: validatedVariants,
           senderIds: resolvedSenderIds,
           attachments,
           includeUnsubscribe,
@@ -1108,15 +1266,37 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               <span className="text-xs font-semibold text-slate-700">AI / Rewrite:</span>
               <select
                 value={aiMode}
-                onChange={(e) => setAiMode(e.target.value as AIMode)}
+                onChange={(e) => {
+                  const next = e.target.value as AIMode;
+                  setAiMode(next);
+                  if (next === 'variant_pool') {
+                    setShowVariantPool(true);
+                  }
+                }}
                 className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold focus:border-indigo-500 focus:outline-none"
               >
                 <option value="none">Off (Use Exact Text)</option>
-                <option value="spintax">Spintax (Free Offline)</option>
-                <option value="ollama">Local AI (Ollama)</option>
-                <option value="openai_compatible">External AI API</option>
+                <option value="variant_pool">
+                  Approved Variant Pool ({approvedVariants.length} ready — Recommended)
+                </option>
+                <option value="spintax">Spintax (Free Offline Per Email)</option>
+                <option value="ollama">Live Local AI (Ollama Per Email)</option>
+                <option value="openai_compatible">Live OpenAI-Compat API Per Email</option>
               </select>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowVariantPool((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                showVariantPool || aiMode === 'variant_pool'
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5 text-indigo-600" />
+              Variant Pool ({approvedVariants.length}/{validatedVariants.length})
+            </button>
 
             <button
               type="button"
@@ -1143,6 +1323,215 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             {loadingPreview ? 'Generating...' : 'Preview Variations'}
           </button>
         </div>
+
+        {/* PRE-GENERATE & VALIDATE VARIANT POOL WORKBENCH */}
+        {showVariantPool && (
+          <div className="mt-4 space-y-3 rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h3 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                  <Sparkles className="h-4 w-4 text-indigo-600" />
+                  Pre-Generated Variant Pool (Validate Once → Send Randomly)
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Create multiple versions of your message upfront, inspect and check all{' '}
+                  <code className="font-mono">{'{{variables}}'}</code>, then approve them. Each
+                  recipient gets one random approved variant with zero AI calls during sending.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="rounded-full bg-white px-3 py-1 font-bold text-indigo-800 shadow-xs">
+                  {approvedVariants.length} approved / {validatedVariants.length} total
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-indigo-100 bg-white p-3 text-xs">
+              <label className="flex items-center gap-1.5 font-semibold text-slate-700">
+                Count:
+                <select
+                  value={variantCount}
+                  onChange={(e) => setVariantCount(Number(e.target.value))}
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                >
+                  <option value={3}>3</option>
+                  <option value={5}>5</option>
+                  <option value={8}>8</option>
+                  <option value={10}>10</option>
+                  <option value={15}>15</option>
+                </select>
+              </label>
+
+              <label className="flex items-center gap-1.5 font-semibold text-slate-700">
+                Generator:
+                <select
+                  value={variantGenSource}
+                  onChange={(e) =>
+                    setVariantGenSource(
+                      e.target.value as 'auto' | 'spintax' | 'ollama' | 'openai_compatible'
+                    )
+                  }
+                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="auto">
+                    Auto ({aiConfig?.mode && aiConfig.mode !== 'none' ? aiConfig.providerName : 'Not Set'})
+                  </option>
+                  <option value="openai_compatible">Local llama.cpp / OpenAI-Compat API</option>
+                  <option value="ollama">Local Ollama</option>
+                  <option value="spintax">Built-in Spintax ({'{Hi|Hello}'})</option>
+                </select>
+              </label>
+
+              <button
+                type="button"
+                disabled={generatingVariants}
+                onClick={() => void handleGenerateVariantPool()}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {generatingVariants ? 'Generating Variants...' : 'Generate Variants'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleAddManualVariant}
+                className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Manual Copy
+              </button>
+
+              {validatedVariants.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleApproveAllValid}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" /> Approve All Valid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVariants([])}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-rose-200 bg-white px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-50"
+                  >
+                    Clear All
+                  </button>
+                </>
+              )}
+
+              {aiConfig?.mode === 'none' && onGoSettings && (
+                <button
+                  type="button"
+                  onClick={onGoSettings}
+                  className="ml-auto text-[11px] font-semibold text-indigo-700 underline hover:text-indigo-900"
+                >
+                  Start Local llama.cpp / Setup AI →
+                </button>
+              )}
+            </div>
+
+            {validatedVariants.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-indigo-200 bg-white/80 p-4 text-center text-xs text-slate-600">
+                No variants in this campaign yet. Click <strong>Generate Variants</strong> (using
+                local <code className="font-mono">llama.cpp</code> or an AI API) or{' '}
+                <strong>Add Manual Copy</strong> to create multiple validated bodies.
+              </div>
+            ) : (
+              <div className="max-h-[460px] space-y-2.5 overflow-y-auto pr-1">
+                {validatedVariants.map((v, idx) => {
+                  const hasWarnings = v.validationWarnings.length > 0;
+                  return (
+                    <div
+                      key={v.id}
+                      className={`rounded-xl border bg-white p-3 text-xs shadow-xs ${
+                        v.approved
+                          ? hasWarnings
+                            ? 'border-amber-300'
+                            : 'border-emerald-300'
+                          : 'border-slate-200 opacity-85'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-900">Variant #{idx + 1}</span>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                            {v.source}
+                          </span>
+                          {hasWarnings ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                              <AlertTriangle className="h-3 w-3" />
+                              Needs review ({v.validationWarnings.length})
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Validated
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateVariant(v.id, { approved: !v.approved })
+                            }
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 font-semibold transition ${
+                              v.approved
+                                ? 'border-emerald-600 bg-emerald-600 text-white'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            {v.approved ? '✓ Approved for Send' : 'Approve'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVariants((prev) => prev.filter((item) => item.id !== v.id))
+                            }
+                            title="Delete variant"
+                            className="rounded-lg p-1.5 text-rose-600 hover:bg-rose-50"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {hasWarnings && (
+                        <ul className="mt-2 list-disc space-y-0.5 rounded-lg bg-amber-50 px-5 py-1.5 text-[11px] text-amber-900">
+                          {v.validationWarnings.map((w, wi) => (
+                            <li key={wi}>{w}</li>
+                          ))}
+                        </ul>
+                      )}
+
+                      <div className="mt-2 space-y-1.5">
+                        <input
+                          type="text"
+                          value={v.subject}
+                          onChange={(e) =>
+                            handleUpdateVariant(v.id, { subject: e.target.value })
+                          }
+                          placeholder="Variant subject..."
+                          className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none"
+                        />
+                        <textarea
+                          rows={3}
+                          value={v.bodyText}
+                          onChange={(e) =>
+                            handleUpdateVariant(v.id, { bodyText: e.target.value })
+                          }
+                          placeholder="Variant body text..."
+                          className="w-full rounded-lg border border-slate-200 p-2.5 text-xs leading-relaxed text-slate-700 focus:border-indigo-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {showOptions && (
           <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">

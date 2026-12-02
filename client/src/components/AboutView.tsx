@@ -55,8 +55,8 @@ export const AboutView: React.FC<AboutViewProps> = ({
     },
     {
       num: '4',
-      title: 'Review Deliverability Hints & Optional Rules',
-      desc: 'Check the Pre-Send Deliverability bar for typos in {{variables}} or spam triggers. Under Extra Options, optionally set a Duplicate Cooldown, future Schedule Start, Daily Send Window, or word variations (Spintax / optional AI).',
+      title: 'Review Deliverability Hints, Variant Pool & Rules',
+      desc: 'Check the Pre-Send Deliverability bar for typos in {{variables}} or spam triggers. Optionally pre-generate & approve multiple body variants (using local llama.cpp or manual edits) to send randomly with zero live AI fees, or set a Duplicate Cooldown / Schedule.',
       actionLabel: null,
       onAction: undefined,
       icon: ShieldCheck,
@@ -182,8 +182,10 @@ export const AboutView: React.FC<AboutViewProps> = ({
               <div className="font-bold text-slate-900">100% Optional</div>
               <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-700">
                 <li>
-                  <strong>AI Rewriter:</strong> Off by default—templates, `{'{{variables}}'}`,
-                  and built-in Spintax (`{'{Hi|Hello}'}`) work with zero AI setup.
+                  <strong>AI Rewriter &amp; Variant Pool:</strong> Off by default—templates, `{'{{variables}}'}`,
+                  and built-in Spintax (`{'{Hi|Hello}'}`) work with zero AI setup. Or pre-generate
+                  a pool of approved body variations using a local GGUF model (`ai-models/` via
+                  `llama.cpp`) once before launch, then send randomly at full speed.
                 </li>
                 <li>
                   <strong>Attachments, Scheduling & Send Windows:</strong> Use only when

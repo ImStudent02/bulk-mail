@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { LocalLlamaManager } from './ai/llamaManager';
 import { createApp } from './app';
 import { AppDatabase } from './db';
 import { NodemailerTransport } from './mailer/smtpMailer';
@@ -15,6 +16,7 @@ const CLIENT_DIST_DIR = path.resolve(process.cwd(), 'dist', 'client');
 
 const db = new AppDatabase(DB_PATH);
 const transport = new NodemailerTransport();
+const llamaManager = new LocalLlamaManager();
 const worker = new CampaignWorker(
   db,
   transport,
@@ -33,6 +35,7 @@ const app = createApp({
   port: PORT,
   clientDistDir: CLIENT_DIST_DIR,
   uploadsDir: UPLOADS_DIR,
+  llamaManager,
 });
 
 const server = app.listen(PORT, HOST, () => {
@@ -55,6 +58,7 @@ const server = app.listen(PORT, HOST, () => {
 
 function shutdown() {
   worker.stop();
+  void llamaManager.stop();
   server.close(() => {
     db.close();
     process.exit(0);

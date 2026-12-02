@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { LocalLlamaManager } from '../server/ai/llamaManager';
 import { createApp } from '../server/app';
 import { AppDatabase, InternalSenderRecord } from '../server/db';
 import { MailTransport, OutgoingAttachment, OutgoingEmailMessage } from '../server/mailer/smtpMailer';
@@ -443,5 +445,186 @@ test('edits draft and paused campaigns safely while blocking edits on running/co
     worker.stop();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+  }
+});
+
+test('generates variant pool via API, enforces approved variants on launch, and delivers random approved bodies', async () => {
+  const db = new AppDatabase(':memory:');
+  const transport = new MockTransport();
+  const worker = new CampaignWorker(db, transport, undefined, 60000);
+  const tmpModels = fs.mkdtempSync(path.join(os.tmpdir(), 'bulkmail-models-'));
+  fs.writeFileSync(path.join(tmpModels, 'Demo-4B.gguf'), 'gguf');
+  const llamaManager = new LocalLlamaManager(tmpModels, 18082);
+  const app = createApp({ db, transport, worker, port: 3000, llamaManager });
+
+  // Mock OpenAI-compatible AI server producing 2 distinct variations
+  let aiCalls = 0;
+  const aiServer = http.createServer((_req, res) => {
+    aiCalls++;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                subject: `Variant ${aiCalls} for {{name}}`,
+                body: `Fresh angle #${aiCalls} for {{name}} at {{company}}. Code SAVE10.`,
+              }),
+            },
+          },
+        ],
+      })
+    );
+  });
+
+  await new Promise<void>((resolve) => aiServer.listen(0, '127.0.0.1', resolve));
+  const aiAddr = aiServer.address();
+  assert.ok(aiAddr && typeof aiAddr === 'object');
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Verify llama status endpoint scans local models
+    const llamaStatus = await fetch(`${baseUrl}/api/ai/llama/status`).then((r) => r.json());
+    assert.equal(llamaStatus.models.length, 1);
+    assert.equal(llamaStatus.models[0].filename, 'Demo-4B.gguf');
+
+    // Configure AI pointing at mock server
+    await fetch(`${baseUrl}/api/ai/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'openai_compatible',
+        providerName: 'Mock Local AI',
+        endpointUrl: `http://127.0.0.1:${aiAddr.port}/v1`,
+        model: 'Demo-4B.gguf',
+      }),
+    });
+
+    await fetch(`${baseUrl}/api/senders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Sender',
+        email: 'pool@example.com',
+        providerPreset: 'custom',
+        smtpHost: 'smtp.example.com',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: 'pool@example.com',
+        smtpPass: 'secret',
+        dailyLimit: 50,
+        minDelaySec: 1,
+        maxDelaySec: 1,
+      }),
+    });
+
+    const listFd = new FormData();
+    listFd.append('listName', 'Pool Recipients');
+    listFd.append(
+      'rawText',
+      'email,name,company\nr1@example.com,Ava,Alpha\nr2@example.com,Ben,Beta'
+    );
+    listFd.append('filename', 'pool.csv');
+    const listRes = await fetch(`${baseUrl}/api/lists/import`, {
+      method: 'POST',
+      body: listFd,
+    }).then((r) => r.json());
+
+    // Generate 2 variants upfront before campaign launch
+    const genRes = await fetch(`${baseUrl}/api/ai/generate-variants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subjectTemplate: 'Hello {{name}}',
+        bodyTextTemplate: 'Hi {{name}} at {{company}}, use SAVE10.',
+        bodyHtmlTemplate: '',
+        protectedTokens: ['SAVE10'],
+        listId: listRes.list.id,
+        count: 2,
+      }),
+    }).then((r) => r.json());
+    assert.equal(genRes.variants.length, 2);
+    assert.equal(genRes.variants[0].approved, true);
+    assert.equal(genRes.variants[1].approved, true);
+
+    // Starting a variant_pool campaign with 0 approved variants must return 400
+    const unapprovedStart = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Empty Pool Launch',
+        listId: listRes.list.id,
+        subjectTemplate: 'Hello {{name}}',
+        bodyTextTemplate: 'Hi {{name}} at {{company}}, use SAVE10.',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'variant_pool',
+        protectedTokens: ['SAVE10'],
+        variants: [{ ...genRes.variants[0], approved: false }],
+        senderIds: [],
+        includeUnsubscribe: false,
+        startImmediately: true,
+      }),
+    });
+    assert.equal(unapprovedStart.status, 400);
+
+    // Reset AI call counter to verify ZERO AI calls happen while worker sends
+    const callsAfterPreGen = aiCalls;
+
+    const launched = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Validated Pool Campaign',
+        listId: listRes.list.id,
+        subjectTemplate: 'Hello {{name}}',
+        bodyTextTemplate: 'Hi {{name}} at {{company}}, use SAVE10.',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'variant_pool',
+        protectedTokens: ['SAVE10'],
+        variants: genRes.variants,
+        senderIds: [],
+        includeUnsubscribe: false,
+        startImmediately: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(launched.variants.length, 2);
+
+    await worker.waitForIdle();
+    await new Promise((r) => setTimeout(r, 1150));
+    await worker.tick();
+    await worker.waitForIdle();
+
+    // Zero additional AI requests occurred during sending!
+    assert.equal(aiCalls, callsAfterPreGen);
+    assert.equal(transport.sentMessages.length, 2);
+    assert.ok(transport.sentMessages[0].text.includes('Alpha'));
+    assert.ok(transport.sentMessages[0].text.includes('SAVE10'));
+    assert.ok(transport.sentMessages[1].text.includes('Beta'));
+    assert.ok(transport.sentMessages[1].text.includes('SAVE10'));
+
+    const jobs = await fetch(`${baseUrl}/api/campaigns/${launched.id}/jobs`).then((r) =>
+      r.json()
+    );
+    assert.ok(
+      jobs.every(
+        (j: { status: string; aiUsed: string | null }) =>
+          j.status === 'sent' && Boolean(j.aiUsed?.startsWith('variant-pool:#'))
+      )
+    );
+  } finally {
+    worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => aiServer.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpModels, { recursive: true, force: true });
   }
 });

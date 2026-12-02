@@ -14,6 +14,7 @@ import {
   CampaignJobStatus,
   CampaignStatus,
   CampaignUpdateInput,
+  CampaignVariant,
   RecipientListSummary,
   RecipientRow,
   SenderDTO,
@@ -182,6 +183,7 @@ export class AppDatabase {
         body_source_type TEXT NOT NULL DEFAULT 'editor',
         ai_mode TEXT NOT NULL DEFAULT 'none',
         protected_tokens_json TEXT NOT NULL DEFAULT '[]',
+        variants_json TEXT NOT NULL DEFAULT '[]',
         sender_ids_json TEXT NOT NULL DEFAULT '[]',
         attachments_json TEXT NOT NULL DEFAULT '[]',
         include_unsubscribe INTEGER NOT NULL DEFAULT 1,
@@ -252,6 +254,7 @@ export class AppDatabase {
     ]);
     this.ensureColumns('campaigns', [
       ['attachments_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['variants_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['dedupe_days', 'INTEGER NOT NULL DEFAULT 0'],
       ['scheduled_at', 'TEXT'],
       ['send_window_start', 'TEXT'],
@@ -921,6 +924,7 @@ export class AppDatabase {
       bodySourceType: row.body_source_type as BodySourceType,
       aiMode: row.ai_mode as AIMode,
       protectedTokens: JSON.parse(String(row.protected_tokens_json || '[]')),
+      variants: JSON.parse(String(row.variants_json || '[]')) as CampaignVariant[],
       senderIds: JSON.parse(String(row.sender_ids_json || '[]')),
       attachments: JSON.parse(String(row.attachments_json || '[]')) as AttachmentRef[],
       includeUnsubscribe: Boolean(row.include_unsubscribe),
@@ -1050,11 +1054,11 @@ export class AppDatabase {
         .prepare(
           `INSERT INTO campaigns (
             name, list_id, subject_template, body_html_template, body_text_template,
-            body_source_type, ai_mode, protected_tokens_json, sender_ids_json, attachments_json,
+            body_source_type, ai_mode, protected_tokens_json, variants_json, sender_ids_json, attachments_json,
             include_unsubscribe, dedupe_days, scheduled_at, send_window_start, send_window_end,
             status, total_jobs, sent_count, failed_count, skipped_count,
             created_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
         )
         .run(
           input.name.trim(),
@@ -1065,6 +1069,7 @@ export class AppDatabase {
           input.bodySourceType,
           input.aiMode,
           JSON.stringify(input.protectedTokens ?? []),
+          JSON.stringify(input.variants ?? []),
           JSON.stringify(input.senderIds ?? []),
           JSON.stringify(input.attachments ?? []),
           input.includeUnsubscribe ? 1 : 0,
@@ -1135,7 +1140,7 @@ export class AppDatabase {
           `UPDATE campaigns SET
             name = ?, list_id = ?, subject_template = ?, body_html_template = ?,
             body_text_template = ?, body_source_type = ?, ai_mode = ?,
-            protected_tokens_json = ?, sender_ids_json = ?, attachments_json = ?,
+            protected_tokens_json = ?, variants_json = ?, sender_ids_json = ?, attachments_json = ?,
             include_unsubscribe = ?, dedupe_days = ?, scheduled_at = ?,
             send_window_start = ?, send_window_end = ?,
             status = ?, started_at = ?, completed_at = NULL
@@ -1150,6 +1155,7 @@ export class AppDatabase {
           input.bodySourceType ?? existing.bodySourceType,
           input.aiMode ?? existing.aiMode,
           JSON.stringify(input.protectedTokens ?? existing.protectedTokens),
+          JSON.stringify(input.variants ?? existing.variants),
           JSON.stringify(input.senderIds ?? existing.senderIds),
           JSON.stringify(input.attachments ?? existing.attachments),
           (input.includeUnsubscribe ?? existing.includeUnsubscribe) ? 1 : 0,
