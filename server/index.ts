@@ -9,14 +9,22 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_PATH =
   process.env.DB_PATH || path.resolve(process.cwd(), 'data', 'bulk-email.db');
+const UPLOADS_DIR =
+  process.env.UPLOADS_DIR || path.resolve(process.cwd(), 'uploads');
 const CLIENT_DIST_DIR = path.resolve(process.cwd(), 'dist', 'client');
 
 const db = new AppDatabase(DB_PATH);
 const transport = new NodemailerTransport();
-const worker = new CampaignWorker(db, transport, () => {
-  const lan = getLanUrls(PORT);
-  return lan[0] ?? `http://localhost:${PORT}`;
-});
+const worker = new CampaignWorker(
+  db,
+  transport,
+  () => {
+    const lan = getLanUrls(PORT);
+    return lan[0] ?? `http://localhost:${PORT}`;
+  },
+  2000,
+  UPLOADS_DIR
+);
 
 const app = createApp({
   db,
@@ -24,6 +32,7 @@ const app = createApp({
   worker,
   port: PORT,
   clientDistDir: CLIENT_DIST_DIR,
+  uploadsDir: UPLOADS_DIR,
 });
 
 const server = app.listen(PORT, HOST, () => {

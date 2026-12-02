@@ -158,6 +158,14 @@ export interface AIConfigUpdateInput {
   fallbackToTemplate?: boolean;
 }
 
+export interface AttachmentRef {
+  id: string;
+  filename: string;
+  storedName: string;
+  contentType: string;
+  size: number;
+}
+
 export interface CampaignDTO {
   id: number;
   name: string;
@@ -170,6 +178,7 @@ export interface CampaignDTO {
   aiMode: AIMode;
   protectedTokens: string[];
   senderIds: number[];
+  attachments: AttachmentRef[];
   includeUnsubscribe: boolean;
   status: CampaignStatus;
   totalJobs: number;
@@ -192,6 +201,7 @@ export interface CampaignCreateInput {
   aiMode: AIMode;
   protectedTokens: string[];
   senderIds: number[];
+  attachments?: AttachmentRef[];
   includeUnsubscribe: boolean;
   startImmediately?: boolean;
 }

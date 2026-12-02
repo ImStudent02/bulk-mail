@@ -5,6 +5,7 @@ import {
   AIConfigDTO,
   AIConfigUpdateInput,
   AIMode,
+  AttachmentRef,
   BodySourceType,
   CampaignCreateInput,
   CampaignDTO,
@@ -151,6 +152,7 @@ export class AppDatabase {
         ai_mode TEXT NOT NULL DEFAULT 'none',
         protected_tokens_json TEXT NOT NULL DEFAULT '[]',
         sender_ids_json TEXT NOT NULL DEFAULT '[]',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
         include_unsubscribe INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'draft',
         total_jobs INTEGER NOT NULL DEFAULT 0,
@@ -200,6 +202,16 @@ export class AppDatabase {
       this.db
         .prepare("INSERT INTO app_settings (key, value) VALUES ('global_paused', '0')")
         .run();
+    }
+
+    // Safe schema migration for existing SQLite databases
+    const campaignCols = this.db
+      .prepare('PRAGMA table_info(campaigns)')
+      .all() as Array<{ name: string }>;
+    if (!campaignCols.some((c) => c.name === 'attachments_json')) {
+      this.db.exec(
+        "ALTER TABLE campaigns ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+      );
     }
 
     // Recover any interrupted jobs or senders after an unexpected restart
@@ -752,6 +764,7 @@ export class AppDatabase {
       aiMode: row.ai_mode as AIMode,
       protectedTokens: JSON.parse(String(row.protected_tokens_json || '[]')),
       senderIds: JSON.parse(String(row.sender_ids_json || '[]')),
+      attachments: JSON.parse(String(row.attachments_json || '[]')) as AttachmentRef[],
       includeUnsubscribe: Boolean(row.include_unsubscribe),
       status: row.status as CampaignStatus,
       totalJobs: total,
@@ -816,10 +829,10 @@ export class AppDatabase {
         .prepare(
           `INSERT INTO campaigns (
             name, list_id, subject_template, body_html_template, body_text_template,
-            body_source_type, ai_mode, protected_tokens_json, sender_ids_json,
+            body_source_type, ai_mode, protected_tokens_json, sender_ids_json, attachments_json,
             include_unsubscribe, status, total_jobs, sent_count, failed_count, skipped_count,
             created_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`
         )
         .run(
           input.name.trim(),
@@ -831,6 +844,7 @@ export class AppDatabase {
           input.aiMode,
           JSON.stringify(input.protectedTokens ?? []),
           JSON.stringify(input.senderIds ?? []),
+          JSON.stringify(input.attachments ?? []),
           input.includeUnsubscribe ? 1 : 0,
           initialStatus,
           recipients.length,
@@ -922,6 +936,24 @@ export class AppDatabase {
   public deleteCampaign(id: number): boolean {
     const res = this.db.prepare('DELETE FROM campaigns WHERE id = ?').run(id);
     return res.changes > 0;
+  }
+
+  public getReferencedAttachmentStoredNames(): Set<string> {
+    const rows = this.db
+      .prepare('SELECT attachments_json FROM campaigns')
+      .all() as Array<{ attachments_json: string }>;
+    const set = new Set<string>();
+    for (const r of rows) {
+      try {
+        const list = JSON.parse(r.attachments_json || '[]') as AttachmentRef[];
+        for (const item of list) {
+          if (item.storedName) set.add(item.storedName);
+        }
+      } catch {
+        // Ignore malformed json
+      }
+    }
+    return set;
   }
 
   public getRunningCampaigns(): CampaignDTO[] {

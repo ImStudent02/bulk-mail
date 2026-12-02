@@ -1,5 +1,7 @@
+import path from 'node:path';
 import { prepareEmailContent } from '../ai/providers';
 import { AppDatabase, InternalSenderRecord } from '../db';
+import { resolveAttachmentFiles } from '../mailer/attachments';
 import { MailTransport } from '../mailer/smtpMailer';
 
 function randomDelayBetween(minSec: number, maxSec: number): number {
@@ -23,7 +25,8 @@ export class CampaignWorker {
     private readonly db: AppDatabase,
     private readonly transport: MailTransport,
     private readonly getUnsubscribeBaseUrl?: () => string | undefined,
-    private readonly pollIntervalMs = 2000
+    private readonly pollIntervalMs = 2000,
+    private readonly uploadsDir = path.resolve(process.cwd(), 'uploads')
   ) {}
 
   public start(): void {
@@ -157,12 +160,15 @@ export class CampaignWorker {
             ? `${baseUrl.replace(/\/$/, '')}/api/unsubscribe?email=${encodeURIComponent(job.recipientEmail)}`
             : undefined;
 
+        const attachments = resolveAttachmentFiles(campaign.attachments, this.uploadsDir);
+
         await this.transport.send(sender, {
           to: job.recipientEmail,
           subject: prepared.subject,
           text: prepared.bodyText,
           html: prepared.bodyHtml,
           unsubscribeUrl: unsubUrl,
+          attachments,
         });
 
         const delaySec = randomDelayBetween(sender.minDelaySec, sender.maxDelaySec);

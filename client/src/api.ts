@@ -2,6 +2,7 @@ import type {
   AIConfigDTO,
   AIConfigUpdateInput,
   AIMode,
+  AttachmentRef,
   CampaignCreateInput,
   CampaignDTO,
   CampaignJobDTO,
@@ -146,6 +147,22 @@ export const api = {
   deleteTemplate: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
 
+  // Attachments
+  uploadAttachments: (files: File[]) => {
+    const fd = new FormData();
+    for (const file of files) {
+      fd.append('files', file);
+    }
+    return apiFetch<{ attachments: AttachmentRef[] }>('/api/attachments', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  deleteAttachment: (storedName: string) =>
+    apiFetch<{ ok: boolean }>(`/api/attachments/${encodeURIComponent(storedName)}`, {
+      method: 'DELETE',
+    }),
+
   // AI
   getAIConfig: () => apiFetch<AIConfigDTO>('/api/ai/config'),
   updateAIConfig: (input: AIConfigUpdateInput) =>
@@ -205,6 +222,7 @@ export const api = {
     protectedTokens: string[];
     sampleVariables: Record<string, string>;
     includeUnsubscribe: boolean;
+    attachments?: AttachmentRef[];
   }) =>
     apiFetch<{ ok: boolean; message: string; preview?: PreviewOutputItem }>(
       '/api/campaigns/send-test',

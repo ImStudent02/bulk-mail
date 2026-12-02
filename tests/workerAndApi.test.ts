@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createApp } from '../server/app';
 import { AppDatabase, InternalSenderRecord } from '../server/db';
-import { MailTransport, OutgoingEmailMessage } from '../server/mailer/smtpMailer';
+import { MailTransport, OutgoingAttachment, OutgoingEmailMessage } from '../server/mailer/smtpMailer';
 import { CampaignWorker } from '../server/worker/campaignWorker';
 
 class MockTransport implements MailTransport {
-  public sentMessages: Array<{ from: string; to: string; subject: string; text: string }> = [];
+  public sentMessages: Array<{
+    from: string;
+    to: string;
+    subject: string;
+    text: string;
+    attachments?: OutgoingAttachment[];
+  }> = [];
 
   async verify(sender: InternalSenderRecord) {
     return { ok: true, message: `Verified ${sender.email}` };
@@ -18,6 +28,7 @@ class MockTransport implements MailTransport {
       to: message.to,
       subject: message.subject,
       text: message.text,
+      attachments: message.attachments,
     });
     return { messageId: `mock-${this.sentMessages.length}` };
   }
@@ -157,5 +168,151 @@ test('API masks secrets, rotates multiple senders, and respects suppression list
     worker.stop();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
+  }
+});
+
+test('supports multiple optional email attachments, delivery, cleanup, and DB migration', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bulkmail-att-'));
+  const uploadsDir = path.join(tmpDir, 'uploads');
+  const dbPath = path.join(tmpDir, 'legacy.db');
+
+  // Seed legacy database without attachments_json column to verify migration
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE campaigns (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      list_id INTEGER NOT NULL,
+      subject_template TEXT NOT NULL,
+      body_html_template TEXT NOT NULL,
+      body_text_template TEXT NOT NULL,
+      body_source_type TEXT NOT NULL DEFAULT 'editor',
+      ai_mode TEXT NOT NULL DEFAULT 'none',
+      protected_tokens_json TEXT NOT NULL DEFAULT '[]',
+      sender_ids_json TEXT NOT NULL DEFAULT '[]',
+      include_unsubscribe INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'draft',
+      total_jobs INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      skipped_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT
+    );
+  `);
+  legacyDb.close();
+
+  const db = new AppDatabase(dbPath);
+  const transport = new MockTransport();
+  const worker = new CampaignWorker(db, transport, undefined, 60000, uploadsDir);
+  const app = createApp({ db, transport, worker, port: 3000, uploadsDir });
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/senders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Promo Sender',
+        email: 'promo@example.com',
+        providerPreset: 'custom',
+        smtpHost: 'smtp.example.com',
+        smtpPort: 587,
+        smtpSecure: false,
+        smtpUser: 'promo@example.com',
+        smtpPass: 'secret',
+        dailyLimit: 50,
+        minDelaySec: 1,
+        maxDelaySec: 1,
+      }),
+    });
+
+    const listFd = new FormData();
+    listFd.append('listName', 'Att List');
+    listFd.append('rawText', 'alice@example.com');
+    listFd.append('filename', 'att.txt');
+    const listRes = await fetch(`${baseUrl}/api/lists/import`, {
+      method: 'POST',
+      body: listFd,
+    }).then((r) => r.json());
+
+    // Upload 2 attachments at once
+    const attFd = new FormData();
+    attFd.append('files', new Blob(['PDF content'], { type: 'application/pdf' }), 'brochure.pdf');
+    attFd.append('files', new Blob(['PNG bytes'], { type: 'image/png' }), 'banner.png');
+    const uploaded = await fetch(`${baseUrl}/api/attachments`, {
+      method: 'POST',
+      body: attFd,
+    }).then((r) => r.json());
+    assert.equal(uploaded.attachments.length, 2);
+
+    // Send test email with both attachments
+    const sendersList = await fetch(`${baseUrl}/api/senders`).then((r) => r.json());
+    const testSendRes = await fetch(`${baseUrl}/api/campaigns/send-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        senderId: sendersList[0].id,
+        testEmail: 'me@example.com',
+        subjectTemplate: 'Test With Files',
+        bodyTextTemplate: 'See attached files.',
+        bodyHtmlTemplate: '',
+        aiMode: 'none',
+        protectedTokens: [],
+        includeUnsubscribe: false,
+        attachments: uploaded.attachments,
+      }),
+    }).then((r) => r.json());
+    assert.equal(testSendRes.ok, true);
+    assert.equal(transport.sentMessages[0].attachments?.length, 2);
+
+    // Create & run campaign with both attachments
+    const camp = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'With Attachments',
+        listId: listRes.list.id,
+        subjectTemplate: 'Attached Docs',
+        bodyTextTemplate: 'Hello!',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'none',
+        protectedTokens: [],
+        senderIds: [],
+        attachments: uploaded.attachments,
+        includeUnsubscribe: false,
+        startImmediately: true,
+      }),
+    }).then((r) => r.json());
+    assert.equal(camp.attachments.length, 2);
+
+    await worker.waitForIdle();
+    await worker.tick();
+    await worker.waitForIdle();
+
+    assert.equal(transport.sentMessages.length, 2);
+    assert.equal(transport.sentMessages[1].attachments?.[0].filename, 'brochure.pdf');
+    assert.equal(transport.sentMessages[1].attachments?.[1].filename, 'banner.png');
+    assert.equal(fs.existsSync(transport.sentMessages[1].attachments![0].path), true);
+
+    // Delete campaign and verify orphaned disk attachments are removed
+    await fetch(`${baseUrl}/api/campaigns/${camp.id}`, { method: 'DELETE' });
+    assert.equal(
+      fs.existsSync(path.join(uploadsDir, uploaded.attachments[0].storedName)),
+      false
+    );
+  } finally {
+    worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   FileText,
   Mail,
+  Paperclip,
   Play,
   Plus,
   Save,
@@ -15,10 +16,12 @@ import {
   Upload,
   Users,
   Wand2,
+  X,
 } from 'lucide-react';
 import type {
   AIConfigDTO,
   AIMode,
+  AttachmentRef,
   BodySourceType,
   RecipientListSummary,
   SenderDTO,
@@ -88,6 +91,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [uploadedBodyFilename, setUploadedBodyFilename] = useState<string | null>(null);
   const [editTab, setEditTab] = useState<'text' | 'html' | 'preview'>('text');
   const [parsingBody, setParsingBody] = useState(false);
+  const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
 
   // Optional AI & Delivery Options (kept neat)
   const [showOptions, setShowOptions] = useState(false);
@@ -236,6 +241,43 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     }
   };
 
+  const handleUploadAttachments = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setUploadingAttachments(true);
+    try {
+      const list = Array.from(files);
+      const res = await api.uploadAttachments(list);
+      setAttachments((prev) => [...prev, ...res.attachments]);
+      onToast(
+        `Attached ${res.attachments.length} file${res.attachments.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Attachment upload failed', 'error');
+    } finally {
+      setUploadingAttachments(false);
+    }
+  };
+
+  const handleRemoveAttachment = async (item: AttachmentRef) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== item.id));
+    try {
+      await api.deleteAttachment(item.storedName);
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  const formatBytes = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const totalAttachmentBytes = useMemo(
+    () => attachments.reduce((sum, a) => sum + a.size, 0),
+    [attachments]
+  );
+
   const insertToken = (snippet: string) => {
     setBodyText((prev) => `${prev}${prev.endsWith(' ') || prev === '' ? '' : ' '}${snippet}`);
   };
@@ -286,6 +328,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         protectedTokens,
         sampleVariables: { name: 'Test User', company: 'Demo Co' },
         includeUnsubscribe,
+        attachments,
       });
       onToast(res.message);
     } catch (err) {
@@ -337,6 +380,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         aiMode,
         protectedTokens,
         senderIds: resolvedSenderIds,
+        attachments,
         includeUnsubscribe,
         startImmediately,
       });
@@ -801,6 +845,68 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 )}
               </div>
             )}
+
+            {/* Optional Multi-File Attachments */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <Paperclip className="h-3.5 w-3.5 text-indigo-600" />
+                  <span>Attachments (Optional)</span>
+                  {attachments.length > 0 && (
+                    <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] text-indigo-800">
+                      {attachments.length} file{attachments.length === 1 ? '' : 's'} ·{' '}
+                      {formatBytes(totalAttachmentBytes)}
+                    </span>
+                  )}
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                  <Plus className="h-3.5 w-3.5 text-indigo-600" />
+                  {uploadingAttachments ? 'Uploading...' : 'Add File(s)'}
+                  <input
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleUploadAttachments(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
+
+              {attachments.length > 0 && (
+                <div className="mt-2.5 flex flex-wrap gap-1.5">
+                  {attachments.map((att) => (
+                    <span
+                      key={att.id}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800"
+                    >
+                      <span className="max-w-[180px] truncate font-medium">
+                        {att.filename}
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        {formatBytes(att.size)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveAttachment(att)}
+                        title="Remove attachment"
+                        className="rounded p-0.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {totalAttachmentBytes > 10 * 1024 * 1024 && (
+                <p className="mt-2 text-[11px] text-amber-700">
+                  Total size is over 10 MB—some SMTP providers reject large bulk attachments.
+                </p>
+              )}
+            </div>
           </div>
         </section>
       </div>

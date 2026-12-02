@@ -1,12 +1,19 @@
 import nodemailer from 'nodemailer';
 import { InternalSenderRecord } from '../db';
 
+export interface OutgoingAttachment {
+  filename: string;
+  path: string;
+  contentType?: string;
+}
+
 export interface OutgoingEmailMessage {
   to: string;
   subject: string;
   text: string;
   html: string;
   unsubscribeUrl?: string;
+  attachments?: OutgoingAttachment[];
 }
 
 export interface MailTransport {
@@ -72,6 +79,10 @@ export class NodemailerTransport implements MailTransport {
         text: message.text,
         html: message.html,
         headers,
+        attachments:
+          message.attachments && message.attachments.length > 0
+            ? message.attachments
+            : undefined,
       });
 
       return { messageId: info.messageId || 'sent' };

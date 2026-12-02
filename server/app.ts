@@ -6,11 +6,17 @@ import multer from 'multer';
 import {
   AIConfigUpdateInput,
   AIMode,
+  AttachmentRef,
   CampaignCreateInput,
   SenderUpsertInput,
 } from '../shared/types';
 import { createAIProvider, prepareEmailContent } from './ai/providers';
 import { AppDatabase, InternalSenderRecord } from './db';
+import {
+  removeUnreferencedAttachments,
+  resolveAttachmentFiles,
+  saveUploadedAttachment,
+} from './mailer/attachments';
 import { MailTransport } from './mailer/smtpMailer';
 import { getLanUrls } from './network';
 import { parseEmailBodyFile, textToCleanHtml } from './parsers/bodyParser';
@@ -29,6 +35,7 @@ export interface AppDependencies {
   worker: CampaignWorker;
   port: number;
   clientDistDir?: string;
+  uploadsDir?: string;
 }
 
 function parseIdParam(raw: unknown): number | null {
@@ -38,6 +45,7 @@ function parseIdParam(raw: unknown): number | null {
 
 export function createApp(deps: AppDependencies): Express {
   const { db, transport, worker, port } = deps;
+  const uploadsDir = deps.uploadsDir || path.resolve(process.cwd(), 'uploads');
   const app = express();
 
   app.use(cors());
@@ -397,6 +405,49 @@ export function createApp(deps: AppDependencies): Express {
     res.json({ ok: true });
   });
 
+  // -------------------- Email Attachments (Multiple Optional) --------------------
+
+  app.post('/api/attachments', upload.array('files', 10), (req, res) => {
+    const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Select one or more files to attach.' });
+      return;
+    }
+    try {
+      const attachments = files.map((file) =>
+        saveUploadedAttachment(uploadsDir, {
+          originalname: file.originalname,
+          mimetype: file.mimetype,
+          buffer: file.buffer,
+          size: file.size,
+        })
+      );
+      res.status(201).json({ attachments });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save attachments',
+      });
+    }
+  });
+
+  app.delete('/api/attachments/:storedName', (req, res) => {
+    const storedName = String(req.params.storedName ?? '');
+    const safeStored = path.basename(storedName);
+    if (!safeStored || safeStored !== storedName) {
+      res.status(400).json({ error: 'Invalid attachment name' });
+      return;
+    }
+    if (db.getReferencedAttachmentStoredNames().has(safeStored)) {
+      res.json({ ok: true, retained: true });
+      return;
+    }
+    const fullPath = path.join(uploadsDir, safeStored);
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+    res.json({ ok: true });
+  });
+
   // -------------------- Pluggable AI Layer --------------------
 
   app.get('/api/ai/config', (_req, res) => {
@@ -521,6 +572,11 @@ export function createApp(deps: AppDependencies): Express {
         return;
       }
 
+      const attachments = Array.isArray(body.attachments)
+        ? (body.attachments as AttachmentRef[])
+        : [];
+      resolveAttachmentFiles(attachments, uploadsDir);
+
       const created = db.createCampaign({
         name: body.name,
         listId: Number(body.listId),
@@ -531,6 +587,7 @@ export function createApp(deps: AppDependencies): Express {
         aiMode: body.aiMode ?? 'none',
         protectedTokens: Array.isArray(body.protectedTokens) ? body.protectedTokens : [],
         senderIds: Array.isArray(body.senderIds) ? body.senderIds.map(Number) : [],
+        attachments,
         includeUnsubscribe: body.includeUnsubscribe ?? true,
         startImmediately: body.startImmediately ?? false,
       });
@@ -631,6 +688,7 @@ export function createApp(deps: AppDependencies): Express {
         protectedTokens,
         sampleVariables,
         includeUnsubscribe,
+        attachments,
       } = req.body ?? {};
 
       if (!senderId || !testEmail) {
@@ -657,11 +715,17 @@ export function createApp(deps: AppDependencies): Express {
         includeUnsubscribe: Boolean(includeUnsubscribe),
       });
 
+      const resolvedAttachments = resolveAttachmentFiles(
+        Array.isArray(attachments) ? (attachments as AttachmentRef[]) : [],
+        uploadsDir
+      );
+
       const sent = await transport.send(sender, {
         to: String(testEmail),
         subject: `[TEST] ${prepared.subject}`,
         text: prepared.bodyText,
         html: prepared.bodyHtml,
+        attachments: resolvedAttachments,
       });
 
       res.json({
@@ -683,10 +747,18 @@ export function createApp(deps: AppDependencies): Express {
       res.status(400).json({ error: 'Invalid campaign ID' });
       return;
     }
+    const existing = db.getCampaign(id);
     const deleted = db.deleteCampaign(id);
     if (!deleted) {
       res.status(404).json({ error: 'Campaign not found' });
       return;
+    }
+    if (existing && existing.attachments.length > 0) {
+      removeUnreferencedAttachments(
+        existing.attachments,
+        db.getReferencedAttachmentStoredNames(),
+        uploadsDir
+      );
     }
     res.json({ ok: true });
   });

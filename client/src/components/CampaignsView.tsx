@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   ListChecks,
+  Paperclip,
   Pause,
   Play,
   Plus,
@@ -228,6 +229,12 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
                         AI: {c.aiMode}
                       </span>
+                      {c.attachments.length > 0 && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                          <Paperclip className="h-3 w-3" />
+                          {c.attachments.length} file{c.attachments.length === 1 ? '' : 's'}
+                        </span>
+                      )}
                     </div>
                     <p className="mt-1 truncate text-xs text-slate-500">
                       <strong>From:</strong> {describeFromSenders(c.senderIds)} →{' '}
