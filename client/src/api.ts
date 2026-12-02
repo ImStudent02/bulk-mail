@@ -257,6 +257,88 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
+  generateVariantsStream: async (
+    input: {
+      subjectTemplate: string;
+      bodyHtmlTemplate: string;
+      bodyTextTemplate: string;
+      protectedTokens: string[];
+      listId?: number;
+      generatorMode?: 'spintax' | 'ollama' | 'openai_compatible';
+      count?: number;
+    },
+    options: {
+      signal?: AbortSignal;
+      onVariant: (variant: CampaignVariant, current: number, total: number) => void;
+    }
+  ): Promise<{ variants: CampaignVariant[]; stoppedEarly: boolean }> => {
+    const res = await fetch('/api/ai/generate-variants', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      signal: options.signal,
+      body: JSON.stringify({ ...input, stream: true }),
+    });
+
+    if (res.status === 401) {
+      throw new UnauthorizedError('Passcode required');
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    if (!res.body) {
+      const data = (await res.json()) as { variants: CampaignVariant[] };
+      data.variants.forEach((v, i) => options.onVariant(v, i + 1, data.variants.length));
+      return { variants: data.variants, stoppedEarly: false };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const collected: CampaignVariant[] = [];
+
+    const handleLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      const msg = JSON.parse(trimmed) as
+        | { type: 'variant'; variant: CampaignVariant; current: number; total: number }
+        | { type: 'done'; count: number }
+        | { type: 'error'; error: string };
+
+      if (msg.type === 'variant') {
+        collected.push(msg.variant);
+        options.onVariant(msg.variant, msg.current, msg.total);
+      } else if (msg.type === 'error') {
+        throw new Error(msg.error || 'Variant generation failed');
+      }
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nlIndex = buffer.indexOf('\n');
+        while (nlIndex !== -1) {
+          const line = buffer.slice(0, nlIndex);
+          buffer = buffer.slice(nlIndex + 1);
+          handleLine(line);
+          nlIndex = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        handleLine(buffer);
+      }
+      return { variants: collected, stoppedEarly: false };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return { variants: collected, stoppedEarly: true };
+      }
+      throw err;
+    }
+  },
   getLlamaStatus: () => apiFetch<LocalLlamaStatusDTO>('/api/ai/llama/status'),
   startLlama: (input?: {
     modelRelativePath?: string;

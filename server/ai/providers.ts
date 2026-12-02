@@ -20,6 +20,7 @@ export interface RewriteInput {
   variationHint?: string;
   avoidExamples?: string[];
   strictTokens?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface RewriteOutput {
@@ -197,10 +198,14 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
       input.avoidExamples
     );
 
+    const signal = input.signal
+      ? AbortSignal.any([AbortSignal.timeout(120000), input.signal])
+      : AbortSignal.timeout(120000);
+
     const res = await fetch(`${this.baseUrl()}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(120000),
+      signal,
       body: JSON.stringify({
         model: this.config.model || 'llama3.2:3b',
         messages,
@@ -295,10 +300,14 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
       headers.Authorization = `Bearer ${this.config.apiKey}`;
     }
 
+    const signal = input.signal
+      ? AbortSignal.any([AbortSignal.timeout(120000), input.signal])
+      : AbortSignal.timeout(120000);
+
     const res = await fetch(`${this.baseUrl()}/chat/completions`, {
       method: 'POST',
       headers,
-      signal: AbortSignal.timeout(120000),
+      signal,
       body: JSON.stringify({
         model: this.config.model || 'llama-3.3-70b-versatile',
         messages,
@@ -383,6 +392,12 @@ export async function generateVariantPool(params: {
   aiConfig: InternalAIConfig;
   generatorMode?: 'spintax' | 'ollama' | 'openai_compatible';
   count: number;
+  signal?: AbortSignal;
+  onVariant?: (
+    variant: CampaignVariant,
+    current: number,
+    total: number
+  ) => void | Promise<void>;
 }): Promise<CampaignVariant[]> {
   const targetCount = Math.min(20, Math.max(1, Math.round(params.count || 5)));
   const effectiveMode =
@@ -424,48 +439,59 @@ export async function generateVariantPool(params: {
   const avoidExamples: string[] = [];
 
   for (let i = 0; i < targetCount; i++) {
+    if (params.signal?.aborted) break;
+
     let bestRewrite: RewriteOutput | null = null;
     let bestWarnings: string[] = [];
     const maxAttempts = effectiveMode === 'spintax' ? 4 : 2;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const angle = VARIATION_ANGLES[(i + attempt) % VARIATION_ANGLES.length];
-      const rewrite = await provider.rewrite({
-        subject: baseSubject,
-        bodyText: baseText,
-        bodyHtml: baseHtml,
-        protectedTokens: promptProtectedTokens,
-        recipientEmail: 'variant@pool',
-        variationHint:
-          effectiveMode === 'spintax'
-            ? undefined
-            : `${angle} (Variant ${i + 1} of ${targetCount})`,
-        avoidExamples: effectiveMode === 'spintax' ? undefined : avoidExamples.slice(-5),
-        strictTokens: false,
-      });
+    try {
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (params.signal?.aborted) break;
+        const angle = VARIATION_ANGLES[(i + attempt) % VARIATION_ANGLES.length];
+        const rewrite = await provider.rewrite({
+          subject: baseSubject,
+          bodyText: baseText,
+          bodyHtml: baseHtml,
+          protectedTokens: promptProtectedTokens,
+          recipientEmail: 'variant@pool',
+          variationHint:
+            effectiveMode === 'spintax'
+              ? undefined
+              : `${angle} (Variant ${i + 1} of ${targetCount})`,
+          avoidExamples: effectiveMode === 'spintax' ? undefined : avoidExamples.slice(-5),
+          strictTokens: false,
+          signal: params.signal,
+        });
 
-      const sig = normalizeCompare(`${rewrite.subject}\n${rewrite.bodyText}`);
-      const warnings = validateCampaignVariant({
-        variantSubject: rewrite.subject,
-        variantBodyText: rewrite.bodyText,
-        variantBodyHtml: rewrite.bodyHtml,
-        baseSubject,
-        baseBodyText: baseText,
-        baseBodyHtml: baseHtml,
-        protectedTokens: params.protectedTokens,
-        availableColumns: params.availableColumns,
-      });
+        const sig = normalizeCompare(`${rewrite.subject}\n${rewrite.bodyText}`);
+        const warnings = validateCampaignVariant({
+          variantSubject: rewrite.subject,
+          variantBodyText: rewrite.bodyText,
+          variantBodyHtml: rewrite.bodyHtml,
+          baseSubject,
+          baseBodyText: baseText,
+          baseBodyHtml: baseHtml,
+          protectedTokens: params.protectedTokens,
+          availableColumns: params.availableColumns,
+        });
 
-      bestRewrite = rewrite;
-      bestWarnings = warnings;
+        bestRewrite = rewrite;
+        bestWarnings = warnings;
 
-      const isDuplicate = seenSignatures.has(sig);
-      if (!isDuplicate && warnings.length === 0) {
+        const isDuplicate = seenSignatures.has(sig);
+        if (!isDuplicate && warnings.length === 0) {
+          break;
+        }
+      }
+    } catch (err) {
+      if (params.signal?.aborted) {
         break;
       }
+      throw err;
     }
 
-    if (!bestRewrite) continue;
+    if (params.signal?.aborted || !bestRewrite) continue;
 
     const finalSig = normalizeCompare(`${bestRewrite.subject}\n${bestRewrite.bodyText}`);
     if (seenSignatures.has(finalSig)) {
@@ -485,7 +511,7 @@ export async function generateVariantPool(params: {
       `Subject: "${bestRewrite.subject}" | Opening: "${bestRewrite.bodyText.slice(0, 90).replace(/\s+/g, ' ')}"`
     );
 
-    variants.push({
+    const variant: CampaignVariant = {
       id: crypto.randomUUID(),
       subject: bestRewrite.subject,
       bodyText: bestRewrite.bodyText,
@@ -497,7 +523,9 @@ export async function generateVariantPool(params: {
       source: bestRewrite.providerLabel,
       validationWarnings: bestWarnings,
       createdAt: new Date().toISOString(),
-    });
+    };
+    variants.push(variant);
+    await params.onVariant?.(variant, variants.length, targetCount);
   }
 
   return variants;

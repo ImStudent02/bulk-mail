@@ -554,6 +554,29 @@ test('generates variant pool via API, enforces approved variants on launch, and 
     assert.equal(genRes.variants[0].approved, true);
     assert.equal(genRes.variants[1].approved, true);
 
+    // Also verify streaming NDJSON mode yields individual variants progressively
+    const streamRes = await fetch(`${baseUrl}/api/ai/generate-variants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        subjectTemplate: 'Hello {{name}}',
+        bodyTextTemplate: 'Hi {{name}} at {{company}}, use SAVE10.',
+        bodyHtmlTemplate: '',
+        protectedTokens: ['SAVE10'],
+        listId: listRes.list.id,
+        count: 2,
+        stream: true,
+      }),
+    });
+    assert.ok(streamRes.headers.get('content-type')?.includes('application/x-ndjson'));
+    const ndjsonLines = (await streamRes.text())
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { type: string; current?: number; count?: number });
+    assert.equal(ndjsonLines.filter((m) => m.type === 'variant').length, 2);
+    assert.equal(ndjsonLines[ndjsonLines.length - 1]?.type, 'done');
+    assert.equal(ndjsonLines[ndjsonLines.length - 1]?.count, 2);
+
     // Starting a variant_pool campaign with 0 approved variants must return 400
     const unapprovedStart = await fetch(`${baseUrl}/api/campaigns`, {
       method: 'POST',

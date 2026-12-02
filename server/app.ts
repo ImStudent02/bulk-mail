@@ -741,19 +741,70 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   app.post('/api/ai/generate-variants', async (req, res) => {
-    try {
-      const {
-        subjectTemplate,
-        bodyHtmlTemplate,
-        bodyTextTemplate,
-        protectedTokens,
-        listId,
-        generatorMode,
-        count,
-      } = req.body ?? {};
+    const {
+      subjectTemplate,
+      bodyHtmlTemplate,
+      bodyTextTemplate,
+      protectedTokens,
+      listId,
+      generatorMode,
+      count,
+      stream,
+    } = req.body ?? {};
 
-      const aiConfig = db.getInternalAIConfig();
-      const list = listId ? db.getRecipientList(Number(listId)) : null;
+    const aiConfig = db.getInternalAIConfig();
+    const list = listId ? db.getRecipientList(Number(listId)) : null;
+    const genMode =
+      generatorMode === 'spintax' ||
+      generatorMode === 'ollama' ||
+      generatorMode === 'openai_compatible'
+        ? generatorMode
+        : undefined;
+    const targetCount = Number(count) || 5;
+
+    if (!stream) {
+      try {
+        const variants = await generateVariantPool({
+          subjectTemplate: String(subjectTemplate ?? ''),
+          bodyHtmlTemplate: String(bodyHtmlTemplate ?? ''),
+          bodyTextTemplate: String(bodyTextTemplate ?? ''),
+          protectedTokens: Array.isArray(protectedTokens)
+            ? protectedTokens.map(String)
+            : [],
+          availableColumns: list?.columns ?? [],
+          aiConfig,
+          generatorMode: genMode,
+          count: targetCount,
+        });
+        res.json({ variants });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error ? err.message : 'Failed to generate campaign variants',
+        });
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    const abortStream = () => controller.abort();
+    req.on('aborted', abortStream);
+    res.on('close', () => {
+      if (!res.writableEnded) abortStream();
+    });
+
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeChunk = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`${JSON.stringify(payload)}\n`);
+      }
+    };
+
+    try {
       const variants = await generateVariantPool({
         subjectTemplate: String(subjectTemplate ?? ''),
         bodyHtmlTemplate: String(bodyHtmlTemplate ?? ''),
@@ -763,21 +814,24 @@ export function createApp(deps: AppDependencies): Express {
           : [],
         availableColumns: list?.columns ?? [],
         aiConfig,
-        generatorMode:
-          generatorMode === 'spintax' ||
-          generatorMode === 'ollama' ||
-          generatorMode === 'openai_compatible'
-            ? generatorMode
-            : undefined,
-        count: Number(count) || 5,
+        generatorMode: genMode,
+        count: targetCount,
+        signal: controller.signal,
+        onVariant: (variant, current, total) => {
+          writeChunk({ type: 'variant', variant, current, total });
+        },
       });
-
-      res.json({ variants });
+      writeChunk({ type: 'done', count: variants.length });
     } catch (err) {
-      res.status(400).json({
+      writeChunk({
+        type: 'error',
         error:
           err instanceof Error ? err.message : 'Failed to generate campaign variants',
       });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
