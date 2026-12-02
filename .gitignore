@@ -16,6 +16,10 @@ uploads/
 .env
 .env.local
 
+# Local AI models (GGUF / weights)
+ai-models/
+*.gguf
+
 # Logs & OS files
 *.log
 .DS_Store
