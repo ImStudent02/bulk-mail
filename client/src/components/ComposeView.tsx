@@ -1,14 +1,19 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
-  CheckCircle2,
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   Eye,
   FileSpreadsheet,
   FileText,
+  Mail,
   Play,
+  Plus,
   Save,
   Send,
-  Sparkles,
+  SlidersHorizontal,
   Upload,
+  Users,
   Wand2,
 } from 'lucide-react';
 import type {
@@ -17,30 +22,50 @@ import type {
   BodySourceType,
   RecipientListSummary,
   SenderDTO,
+  SenderPresetInfo,
   TemplateDTO,
 } from '../../../shared/types';
 import { api, PreviewOutputItem } from '../api';
+import { SenderFormModal } from './SenderFormModal';
 
 interface ComposeViewProps {
   lists: RecipientListSummary[];
   senders: SenderDTO[];
+  presets: SenderPresetInfo[];
   templates: TemplateDTO[];
   aiConfig: AIConfigDTO | null;
   onRefresh: () => Promise<void>;
   onCampaignCreated: () => void;
+  onGoSenders: () => void;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
+
+type FromSelectionMode = 'all' | 'single' | 'multi';
 
 export const ComposeView: React.FC<ComposeViewProps> = ({
   lists,
   senders,
+  presets,
   templates,
   aiConfig,
   onRefresh,
   onCampaignCreated,
+  onGoSenders,
   onToast,
 }) => {
-  // Left 50%: List selection or quick upload
+  const enabledSenders = useMemo(() => senders.filter((s) => s.enabled), [senders]);
+
+  // FROM selector state (always clearly visible at top of Campaign layout)
+  const [fromMode, setFromMode] = useState<FromSelectionMode>(
+    senders.length === 1 ? 'single' : 'all'
+  );
+  const [singleSenderId, setSingleSenderId] = useState<number>(
+    enabledSenders[0]?.id ?? senders[0]?.id ?? 0
+  );
+  const [multiSenderIds, setMultiSenderIds] = useState<number[]>([]);
+  const [quickAddSenderOpen, setQuickAddSenderOpen] = useState(false);
+
+  // TO (Left 50%): List selection or quick upload
   const [listMode, setListMode] = useState<'existing' | 'upload'>(
     lists.length > 0 ? 'existing' : 'upload'
   );
@@ -50,7 +75,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [quickRawText, setQuickRawText] = useState('');
   const [importingList, setImportingList] = useState(false);
 
-  // Right 50%: Email Body (upload file or write directly)
+  // BODY (Right 50%): Email Subject & Body (upload file or write directly)
   const [campaignName, setCampaignName] = useState('');
   const [subject, setSubject] = useState(
     'Quick announcement for {{name|there}}'
@@ -64,20 +89,30 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [editTab, setEditTab] = useState<'text' | 'html' | 'preview'>('text');
   const [parsingBody, setParsingBody] = useState(false);
 
-  // AI & Sender configuration
+  // Optional AI & Delivery Options (kept neat)
+  const [showOptions, setShowOptions] = useState(false);
   const [aiMode, setAiMode] = useState<AIMode>(aiConfig?.mode ?? 'none');
   const [protectedTokensRaw, setProtectedTokensRaw] = useState('');
-  const [useAllSenders, setUseAllSenders] = useState(true);
-  const [selectedSenderIds, setSelectedSenderIds] = useState<number[]>([]);
   const [includeUnsubscribe, setIncludeUnsubscribe] = useState(true);
 
   // Preview & Test Send
   const [previews, setPreviews] = useState<PreviewOutputItem[]>([]);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [testEmail, setTestEmail] = useState('');
-  const [testSenderId, setTestSenderId] = useState<number>(senders[0]?.id ?? 0);
   const [sendingTest, setSendingTest] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (singleSenderId === 0 && senders.length > 0) {
+      setSingleSenderId(enabledSenders[0]?.id ?? senders[0].id);
+    }
+  }, [senders, enabledSenders, singleSenderId]);
+
+  useEffect(() => {
+    if (selectedListId === 0 && lists.length > 0) {
+      setSelectedListId(lists[0].id);
+    }
+  }, [lists, selectedListId]);
 
   const activeList = useMemo(
     () => lists.find((l) => l.id === selectedListId) ?? null,
@@ -102,6 +137,22 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         .filter(Boolean),
     [protectedTokensRaw]
   );
+
+  const resolvedSenderIds = useMemo(() => {
+    if (fromMode === 'single') {
+      return singleSenderId ? [singleSenderId] : [];
+    }
+    if (fromMode === 'multi') {
+      return multiSenderIds;
+    }
+    return []; // empty array = auto-rotate across all enabled senders
+  }, [fromMode, singleSenderId, multiSenderIds]);
+
+  const effectiveTestSenderId = useMemo(() => {
+    if (fromMode === 'single' && singleSenderId) return singleSenderId;
+    if (fromMode === 'multi' && multiSenderIds.length > 0) return multiSenderIds[0];
+    return enabledSenders[0]?.id ?? senders[0]?.id ?? 0;
+  }, [fromMode, singleSenderId, multiSenderIds, enabledSenders, senders]);
 
   const handleQuickListImport = async () => {
     if (!quickListFile && !quickRawText.trim()) {
@@ -146,12 +197,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       setBodyHtml(parsed.bodyHtml);
       setBodySourceType(parsed.sourceType);
       setUploadedBodyFilename(parsed.sourceFilename);
-      if (parsed.sourceType === 'html' || parsed.sourceType === 'docx') {
-        setEditTab('preview');
-      } else {
-        setEditTab('text');
-      }
-      onToast(`Loaded email body from "${parsed.sourceFilename}" (${parsed.sourceType.toUpperCase()}).`);
+      setEditTab(parsed.sourceType === 'html' || parsed.sourceType === 'docx' ? 'preview' : 'text');
+      onToast(`Loaded email body from "${parsed.sourceFilename}".`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to parse body file', 'error');
     } finally {
@@ -219,19 +266,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   };
 
   const handleSendTest = async () => {
-    const senderToUse = testSenderId || senders.find((s) => s.enabled)?.id || senders[0]?.id;
-    if (!senderToUse) {
-      onToast('Add at least one sender account in Sender Control Panel first.', 'error');
+    if (!effectiveTestSenderId) {
+      onToast('Add at least one From email first.', 'error');
       return;
     }
     if (!testEmail.trim()) {
-      onToast('Enter a destination email for the test send.', 'error');
+      onToast('Enter an email address to send the test to.', 'error');
       return;
     }
     setSendingTest(true);
     try {
       const res = await api.sendTestEmail({
-        senderId: senderToUse,
+        senderId: effectiveTestSenderId,
         testEmail: testEmail.trim(),
         subjectTemplate: subject,
         bodyHtmlTemplate: bodyHtml,
@@ -251,19 +297,27 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
   const handleCreateCampaign = async (startImmediately: boolean) => {
     if (!selectedListId) {
-      onToast('Please select or upload a recipient email list first.', 'error');
+      onToast('Please choose or upload a To email list.', 'error');
       return;
     }
     if (!subject.trim()) {
-      onToast('Please enter an email subject.', 'error');
+      onToast('Please enter a Subject line.', 'error');
       return;
     }
     if (!bodyText.trim() && !bodyHtml.trim()) {
-      onToast('Please write or upload an email body.', 'error');
+      onToast('Please write or upload an Email Body.', 'error');
       return;
     }
-    if (startImmediately && senders.filter((s) => s.enabled).length === 0) {
-      onToast('No enabled senders found. Add or enable a sender in Senders tab first.', 'error');
+    if (fromMode === 'single' && !singleSenderId) {
+      onToast('Select a From email address first.', 'error');
+      return;
+    }
+    if (fromMode === 'multi' && multiSenderIds.length === 0) {
+      onToast('Pick at least one From email address (or switch to All Active).', 'error');
+      return;
+    }
+    if (startImmediately && enabledSenders.length === 0) {
+      onToast('No active From email accounts. Add or enable one first.', 'error');
       return;
     }
 
@@ -282,14 +336,14 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         bodySourceType,
         aiMode,
         protectedTokens,
-        senderIds: useAllSenders ? [] : selectedSenderIds,
+        senderIds: resolvedSenderIds,
         includeUnsubscribe,
         startImmediately,
       });
       await onRefresh();
       onToast(
         startImmediately
-          ? `Campaign "${name}" launched!`
+          ? `Campaign "${name}" started!`
           : `Campaign "${name}" saved as draft.`
       );
       onCampaignCreated();
@@ -301,18 +355,16 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+    <div className="space-y-4">
+      {/* FROM + CAMPAIGN HEADER CARD (Solves "Where is From?") */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h1 className="text-lg font-bold text-slate-900 sm:text-xl">
-              50-50 Campaign Composer
+              New Email Campaign
             </h1>
-            <p className="mt-0.5 text-sm text-slate-600">
-              Left side: upload or pick your <strong>Email List</strong> (Excel/CSV/TXT).
-              Right side: write or upload your <strong>Email Body</strong> (.docx, .html,
-              .md, .txt).
+            <p className="text-xs text-slate-500 sm:text-sm">
+              Pick who sends it (<strong>From</strong>), who receives it (<strong>To list</strong>), and your message.
             </p>
           </div>
           <input
@@ -320,19 +372,165 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             placeholder="Campaign Name (optional)"
             value={campaignName}
             onChange={(e) => setCampaignName(e.target.value)}
-            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium focus:border-indigo-500 focus:outline-none sm:w-64"
+            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium focus:border-indigo-500 focus:outline-none sm:w-60"
           />
         </div>
-      </div>
 
-      {/* 50-50 Split Grid */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* LEFT 50%: EMAIL LIST */}
+        {/* PROMINENT FROM BAR */}
+        <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                <Mail className="h-4 w-4 text-indigo-600" />
+                From:
+              </span>
+
+              <div className="inline-flex rounded-lg bg-slate-200/70 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setFromMode('all')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    fromMode === 'all'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All Active ({enabledSenders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFromMode('single')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    fromMode === 'single'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  One Email
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFromMode('multi')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    fromMode === 'multi'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Pick Multiple
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setQuickAddSenderOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add From Email
+              </button>
+              {senders.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onGoSenders}
+                  className="text-xs font-semibold text-slate-500 underline-offset-2 hover:text-slate-800 hover:underline"
+                >
+                  Manage All
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* FROM Picker Content */}
+          <div className="mt-3">
+            {senders.length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span className="flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                  No From email added yet. Add Gmail, Brevo, or SMTP to start sending.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQuickAddSenderOpen(true)}
+                  className="rounded-lg bg-amber-600 px-3 py-1 font-semibold text-white hover:bg-amber-700"
+                >
+                  + Connect Email Now
+                </button>
+              </div>
+            ) : fromMode === 'all' ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {enabledSenders.length === 0 ? (
+                  <span className="font-medium text-rose-700">
+                    All sender accounts are paused — enable one in From Accounts.
+                  </span>
+                ) : (
+                  <>
+                    <span className="text-slate-600">Auto-rotating between:</span>
+                    {enabledSenders.map((s) => (
+                      <span
+                        key={s.id}
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-medium text-emerald-800"
+                      >
+                        {s.email}
+                      </span>
+                    ))}
+                  </>
+                )}
+              </div>
+            ) : fromMode === 'single' ? (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <select
+                  value={singleSenderId}
+                  onChange={(e) => setSingleSenderId(Number(e.target.value))}
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium focus:border-indigo-500 focus:outline-none sm:max-w-md"
+                >
+                  <option value={0}>-- Choose From email --</option>
+                  {senders.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} &lt;{s.email}&gt; {!s.enabled ? '(Paused)' : `(${s.sentToday}/${s.dailyLimit} today)`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {senders.map((s) => {
+                  const checked = multiSenderIds.includes(s.id);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() =>
+                        setMultiSenderIds((prev) =>
+                          checked ? prev.filter((id) => id !== s.id) : [...prev, s.id]
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition ${
+                        checked
+                          ? 'border-indigo-600 bg-indigo-600 text-white'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{checked ? '✓' : '+'}</span>
+                      <span>{s.email}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 50-50 SPLIT: TO (EMAIL LIST) | EMAIL SUBJECT & BODY */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {/* LEFT 50%: TO (EMAIL LIST) */}
         <section className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <FileSpreadsheet className="h-5 w-5 text-indigo-600" />
-              1. Email List (50%)
+              <Users className="h-5 w-5 text-indigo-600" />
+              To: Email List
             </h2>
             <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-semibold">
               <button
@@ -360,20 +558,17 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             <div className="mt-4 space-y-3">
               {lists.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
-                  No saved lists yet. Switch to <strong>Upload Excel / CSV</strong> to add
-                  one right here!
+                  No saved email lists yet. Switch to <strong>Upload Excel / CSV</strong> to
+                  add your recipients right here.
                 </div>
               ) : (
                 <>
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Choose Recipient List
-                  </label>
                   <select
                     value={selectedListId}
                     onChange={(e) => setSelectedListId(Number(e.target.value))}
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm font-medium focus:border-indigo-500 focus:outline-none"
                   >
-                    <option value={0}>-- Select a list --</option>
+                    <option value={0}>-- Select a recipient list --</option>
                     {lists.map((l) => (
                       <option key={l.id} value={l.id}>
                         {l.name} ({l.validCount} valid / {l.totalCount} total)
@@ -384,13 +579,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   {activeList && (
                     <div className="rounded-xl bg-slate-50 p-3.5 text-xs text-slate-700">
                       <div className="flex items-center justify-between font-semibold">
-                        <span>Source: {activeList.sourceFilename}</span>
+                        <span className="flex items-center gap-1.5">
+                          <FileSpreadsheet className="h-3.5 w-3.5 text-indigo-600" />
+                          {activeList.sourceFilename}
+                        </span>
                         <span className="text-emerald-700">
-                          {activeList.validCount} valid emails
+                          {activeList.validCount} ready to send
                         </span>
                       </div>
-                      <div className="mt-2">
-                        <span className="text-slate-500">Available columns (click to insert):</span>
+                      <div className="mt-2.5">
+                        <span className="text-slate-500">
+                          Tap to insert column into email body:
+                        </span>
                         <div className="mt-1.5 flex flex-wrap gap-1.5">
                           {availableVariables.map((v) => (
                             <button
@@ -413,7 +613,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             <div className="mt-4 space-y-3">
               <input
                 type="text"
-                placeholder="List Name (e.g. Q4 Promo Leads)"
+                placeholder="List Name (e.g. Promo Leads)"
                 value={quickListName}
                 onChange={(e) => setQuickListName(e.target.value)}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
@@ -435,7 +635,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               {!quickListFile && (
                 <textarea
                   rows={3}
-                  placeholder={'Or paste emails directly (one per line or CSV):\nname,email\nAlex,alex@example.com'}
+                  placeholder={'Or paste emails directly:\nname,email\nAlex,alex@example.com'}
                   value={quickRawText}
                   onChange={(e) => setQuickRawText(e.target.value)}
                   className="w-full rounded-xl border border-slate-300 p-2.5 font-mono text-xs focus:border-indigo-500 focus:outline-none"
@@ -447,7 +647,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 onClick={handleQuickListImport}
                 className="min-h-[40px] w-full rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
               >
-                {importingList ? 'Importing List...' : 'Import & Select This List'}
+                {importingList ? 'Importing List...' : 'Import & Use This List'}
               </button>
             </div>
           )}
@@ -458,7 +658,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
               <FileText className="h-5 w-5 text-indigo-600" />
-              2. Email Body (50%)
+              Message: Subject & Body
             </h2>
             <div className="flex flex-wrap items-center gap-2">
               {templates.length > 0 && (
@@ -482,31 +682,25 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 onClick={handleSaveTemplate}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
-                <Save className="h-3.5 w-3.5" /> Save Template
+                <Save className="h-3.5 w-3.5" /> Save
               </button>
             </div>
           </div>
 
           <div className="mt-3 space-y-3">
-            {/* Upload Email Body File Button */}
-            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-indigo-300 bg-indigo-50/50 px-3.5 py-2.5 text-xs transition hover:bg-indigo-50">
-              <div className="flex items-center gap-2.5">
+            <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-indigo-300 bg-indigo-50/50 px-3.5 py-2 text-xs transition hover:bg-indigo-50">
+              <div className="flex items-center gap-2">
                 <Upload className="h-4 w-4 shrink-0 text-indigo-600" />
-                <div>
-                  <span className="font-semibold text-indigo-950">
-                    {parsingBody
-                      ? 'Parsing file...'
-                      : uploadedBodyFilename
-                        ? `Loaded: ${uploadedBodyFilename}`
-                        : 'Upload Email Body File (.docx, .html, .md, .txt)'}
-                  </span>
-                  <span className="block text-[11px] text-indigo-700">
-                    Or write & edit directly below
-                  </span>
-                </div>
+                <span className="font-semibold text-indigo-950">
+                  {parsingBody
+                    ? 'Reading file...'
+                    : uploadedBodyFilename
+                      ? `Loaded: ${uploadedBodyFilename}`
+                      : 'Upload Email Body (.docx, .html, .md, .txt)'}
+                </span>
               </div>
               <span className="rounded-lg bg-white px-2.5 py-1 font-semibold text-indigo-700 shadow-sm">
-                Choose File
+                Upload
               </span>
               <input
                 type="file"
@@ -519,7 +713,6 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               />
             </label>
 
-            {/* Subject */}
             <div>
               <label className="block text-xs font-semibold text-slate-700">
                 Subject Line
@@ -528,12 +721,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 type="text"
                 value={subject}
                 onChange={(e) => setSubject(e.target.value)}
-                placeholder="e.g. {Quick announcement|Special update} for {{name|there}}"
+                placeholder="e.g. Quick update for {{name|there}}"
                 className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
               />
             </div>
 
-            {/* Editor Mode Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-semibold">
                 <button
@@ -543,7 +735,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     editTab === 'text' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                   }`}
                 >
-                  Plain / Text
+                  Text
                 </button>
                 <button
                   type="button"
@@ -552,7 +744,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     editTab === 'html' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                   }`}
                 >
-                  HTML Source
+                  HTML
                 </button>
                 <button
                   type="button"
@@ -561,7 +753,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     editTab === 'preview' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                   }`}
                 >
-                  Visual Preview
+                  Preview
                 </button>
               </div>
               <button
@@ -569,7 +761,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 onClick={() => insertToken('{Hi|Hello|Hey}')}
                 className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
               >
-                + Spintax {'{Hi|Hello}'}
+                + Word Spin {'{Hi|Hello}'}
               </button>
             </div>
 
@@ -581,7 +773,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   setBodyText(e.target.value);
                   if (bodySourceType === 'editor') setBodyHtml('');
                 }}
-                placeholder="Write your announcement or promo email here..."
+                placeholder="Write your promotional email or announcement here..."
                 className="w-full rounded-xl border border-slate-300 p-3 text-sm leading-relaxed focus:border-indigo-500 focus:outline-none"
               />
             )}
@@ -594,7 +786,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   setBodyHtml(e.target.value);
                   setBodySourceType('html');
                 }}
-                placeholder="<p>Hi {{name}},</p><p>Your HTML body...</p>"
+                placeholder="<p>Hi {{name}},</p>"
                 className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs focus:border-indigo-500 focus:outline-none"
               />
             )}
@@ -612,150 +804,78 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         </section>
       </div>
 
-      {/* Pluggable AI, Senders & Launch Controls */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-        <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-          <Sparkles className="h-5 w-5 text-indigo-600" />
-          3. Senders, Pluggable AI Rewriter & Launch
-        </h2>
+      {/* CLEAN LAUNCH & OPTIONAL AI BAR */}
+      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-700">AI / Rewrite:</span>
+              <select
+                value={aiMode}
+                onChange={(e) => setAiMode(e.target.value as AIMode)}
+                className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold focus:border-indigo-500 focus:outline-none"
+              >
+                <option value="none">Off (Use Exact Text)</option>
+                <option value="spintax">Spintax (Free Offline)</option>
+                <option value="ollama">Local AI (Ollama)</option>
+                <option value="openai_compatible">External AI API</option>
+              </select>
+            </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
-          {/* AI Rewriter Mode */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700">
-              Pluggable AI / Variation Mode
-            </label>
-            <select
-              value={aiMode}
-              onChange={(e) => setAiMode(e.target.value as AIMode)}
-              className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium focus:border-indigo-500 focus:outline-none"
+            <button
+              type="button"
+              onClick={() => setShowOptions((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
             >
-              <option value="none">Off — Exact Base Template (No AI)</option>
-              <option value="spintax">Built-in Spintax (Free, Offline)</option>
-              <option value="ollama">Local AI — Ollama (Free Local)</option>
-              <option value="openai_compatible">
-                Cloud / Custom OpenAI-Compatible AI
-              </option>
-            </select>
-            <p className="mt-1 text-[11px] text-slate-500">
-              AI is 100% optional. Spintax & templates work immediately without any model.
-            </p>
-          </div>
-
-          {/* Protected Tokens */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700">
-              Protected Words / Promo Codes (comma-separated)
-            </label>
-            <input
-              type="text"
-              placeholder="e.g. SAVE25, Jan 31, MyBrand"
-              value={protectedTokensRaw}
-              onChange={(e) => setProtectedTokensRaw(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-            />
-            <p className="mt-1 text-[11px] text-slate-500">
-              Links (https://...) are auto-protected so AI never alters your URLs.
-            </p>
-          </div>
-
-          {/* Sender Pool Selection */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700">
-              Sender Accounts ({senders.filter((s) => s.enabled).length} enabled)
-            </label>
-            <div className="mt-1.5 space-y-1.5">
-              <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={useAllSenders}
-                  onChange={(e) => setUseAllSenders(e.target.checked)}
-                  className="h-4 w-4 rounded text-indigo-600"
-                />
-                Auto-rotate across all enabled senders
-              </label>
-              {!useAllSenders && (
-                <div className="max-h-24 space-y-1 overflow-auto rounded-xl border border-slate-200 p-2">
-                  {senders.map((s) => (
-                    <label key={s.id} className="flex items-center gap-2 text-xs">
-                      <input
-                        type="checkbox"
-                        checked={selectedSenderIds.includes(s.id)}
-                        onChange={(e) => {
-                          setSelectedSenderIds((prev) =>
-                            e.target.checked
-                              ? [...prev, s.id]
-                              : prev.filter((id) => id !== s.id)
-                          );
-                        }}
-                      />
-                      <span className="truncate">
-                        {s.name} ({s.email})
-                      </span>
-                    </label>
-                  ))}
-                </div>
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Extra Options
+              {showOptions ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
               )}
-              <label className="flex items-center gap-2 pt-1 text-xs text-slate-600">
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={loadingPreview}
+            onClick={handleGeneratePreviews}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+          >
+            <Wand2 className="h-4 w-4 text-indigo-600" />
+            {loadingPreview ? 'Generating...' : 'Preview Variations'}
+          </button>
+        </div>
+
+        {showOptions && (
+          <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700">
+                Protected Words / Promo Codes (never changed by AI)
+              </label>
+              <input
+                type="text"
+                placeholder="e.g. SAVE25, Jan 31, MyBrand"
+                value={protectedTokensRaw}
+                onChange={(e) => setProtectedTokensRaw(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+            <div className="flex items-end pb-1">
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
                 <input
                   type="checkbox"
                   checked={includeUnsubscribe}
                   onChange={(e) => setIncludeUnsubscribe(e.target.checked)}
                   className="h-4 w-4 rounded text-indigo-600"
                 />
-                Include Unsubscribe / Opt-out footer (recommended)
+                Include Unsubscribe / Opt-out line at bottom (helps avoid spam)
               </label>
             </div>
           </div>
-        </div>
+        )}
 
-        {/* Preview & Send Test Row */}
-        <div className="mt-4 flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={loadingPreview}
-              onClick={handleGeneratePreviews}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-            >
-              <Wand2 className="h-4 w-4 text-indigo-600" />
-              {loadingPreview ? 'Generating...' : 'Preview 2 Email Variations'}
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={testSenderId}
-              onChange={(e) => setTestSenderId(Number(e.target.value))}
-              className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs"
-            >
-              <option value={0}>Select sender...</option>
-              {senders.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.email}
-                </option>
-              ))}
-            </select>
-            <input
-              type="email"
-              placeholder="Send 1 test to email..."
-              value={testEmail}
-              onChange={(e) => setTestEmail(e.target.value)}
-              className="w-48 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={sendingTest}
-              onClick={handleSendTest}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-            >
-              <Send className="h-3.5 w-3.5" />
-              {sendingTest ? 'Sending...' : 'Send Test'}
-            </button>
-          </div>
-        </div>
-
-        {/* Sample Variation Cards */}
         {previews.length > 0 && (
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
             {previews.map((p, idx) => (
@@ -764,20 +884,15 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 text-xs"
               >
                 <div className="flex items-center justify-between">
-                  <span className="font-bold text-indigo-900">
-                    Variation #{idx + 1}
-                  </span>
+                  <span className="font-bold text-indigo-900">Sample #{idx + 1}</span>
                   <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600">
                     {p.providerLabel}
                   </span>
                 </div>
-                {p.note && (
-                  <p className="mt-1 text-[11px] text-amber-700">Note: {p.note}</p>
-                )}
-                <div className="mt-2 font-semibold text-slate-900">
+                <div className="mt-1.5 font-semibold text-slate-900">
                   Subject: {p.subject}
                 </div>
-                <div className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2.5 text-slate-700">
+                <div className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2.5 text-slate-700">
                   {p.bodyText}
                 </div>
               </div>
@@ -785,27 +900,65 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           </div>
         )}
 
-        {/* Submit Actions */}
-        <div className="mt-5 flex flex-col-reverse gap-2.5 border-t border-slate-100 pt-4 sm:flex-row sm:justify-end">
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => handleCreateCampaign(false)}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50"
-          >
-            <Eye className="h-4 w-4" /> Save as Draft
-          </button>
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => handleCreateCampaign(true)}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
-          >
-            <Play className="h-4 w-4" />
-            {submitting ? 'Creating Campaign...' : 'Launch Campaign Now'}
-          </button>
+        {/* Test Send + Launch Row */}
+        <div className="mt-4 flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="email"
+              placeholder="Send 1 test email to..."
+              value={testEmail}
+              onChange={(e) => setTestEmail(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none sm:w-52"
+            />
+            <button
+              type="button"
+              disabled={sendingTest}
+              onClick={handleSendTest}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {sendingTest ? 'Sending...' : 'Send Test'}
+            </button>
+          </div>
+
+          <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleCreateCampaign(false)}
+              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+            >
+              <Eye className="h-4 w-4" /> Save Draft
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => handleCreateCampaign(true)}
+              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-60"
+            >
+              <Play className="h-4 w-4" />
+              {submitting ? 'Starting...' : 'Send Campaign Now'}
+            </button>
+          </div>
         </div>
-      </div>
+      </section>
+
+      {/* Inline Quick Add From Email Modal */}
+      <SenderFormModal
+        open={quickAddSenderOpen}
+        editingSender={null}
+        presets={presets}
+        onClose={() => setQuickAddSenderOpen(false)}
+        onToast={onToast}
+        onSaved={async (saved) => {
+          await onRefresh();
+          if (fromMode === 'single') {
+            setSingleSenderId(saved.id);
+          } else if (fromMode === 'multi') {
+            setMultiSenderIds((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id]));
+          }
+        }}
+      />
     </div>
   );
 };

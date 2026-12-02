@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
+  Copy,
   FileSpreadsheet,
   Mail,
+  PanelLeftClose,
+  PanelLeftOpen,
   PenSquare,
   Send,
   Settings2,
@@ -30,7 +33,8 @@ import { SendersView } from './components/SendersView';
 type TabId = 'campaigns' | 'compose' | 'lists' | 'senders' | 'ai';
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<TabId>('campaigns');
+  const [activeTab, setActiveTab] = useState<TabId>('compose');
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [systemStatus, setSystemStatus] = useState<SystemStatusDTO | null>(null);
   const [senders, setSenders] = useState<SenderDTO[]>([]);
   const [presets, setPresets] = useState<SenderPresetInfo[]>([]);
@@ -94,144 +98,207 @@ export const App: React.FC = () => {
   const navItems: Array<{
     id: TabId;
     label: string;
-    mobileLabel: string;
+    shortLabel: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }> = [
     {
+      id: 'compose',
+      label: 'Compose & Send',
+      shortLabel: 'Compose',
+      icon: PenSquare,
+    },
+    {
       id: 'campaigns',
       label: 'Campaigns',
-      mobileLabel: 'Campaigns',
+      shortLabel: 'Campaigns',
       icon: Activity,
       badge: systemStatus?.activeCampaigns || undefined,
     },
     {
-      id: 'compose',
-      label: 'Compose (50/50)',
-      mobileLabel: 'Compose',
-      icon: PenSquare,
-    },
-    {
       id: 'lists',
-      label: 'Email Lists',
-      mobileLabel: 'Lists',
+      label: 'Email Lists (To)',
+      shortLabel: 'Lists',
       icon: FileSpreadsheet,
     },
     {
       id: 'senders',
-      label: 'Sender Control Panel',
-      mobileLabel: 'Senders',
+      label: 'From Accounts',
+      shortLabel: 'From',
       icon: Send,
       badge: systemStatus?.enabledSenders,
     },
     {
       id: 'ai',
-      label: 'AI & LAN Settings',
-      mobileLabel: 'AI / LAN',
+      label: 'AI & LAN Setup',
+      shortLabel: 'AI / LAN',
       icon: Settings2,
     },
   ];
 
-  const primaryLanUrl = systemStatus?.lanUrls?.[0];
+  const primaryLanUrl =
+    systemStatus?.lanUrls?.[0] ?? `http://localhost:${systemStatus?.port ?? 3000}`;
+
+  const copyLanUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(primaryLanUrl);
+      showToast(`Copied LAN URL: ${primaryLanUrl}`);
+    } catch {
+      showToast(`LAN URL: ${primaryLanUrl}`);
+    }
+  };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 md:flex">
-      {/* DESKTOP SIDEBAR */}
-      <aside className="hidden md:flex md:w-64 md:shrink-0 md:flex-col md:border-r md:border-slate-200 md:bg-white">
-        <div className="flex items-center gap-2.5 border-b border-slate-100 px-5 py-4">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
-            <Mail className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="text-sm font-extrabold tracking-tight text-slate-900">
-              BulkMail Studio
-            </div>
-            <div className="text-[11px] font-medium text-slate-500">
-              LAN Multi-Sender Hub
-            </div>
-          </div>
-        </div>
+    <div className="flex min-h-screen flex-col bg-slate-100/70 text-slate-900">
+      {/* UNIFIED TOP WORKSPACE BAR */}
+      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-3.5 py-2.5 sm:px-6">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((v) => !v)}
+              title={sidebarOpen ? 'Collapse navigation' : 'Expand navigation'}
+              aria-label={sidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+              className="hidden h-9 w-9 items-center justify-center rounded-xl text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 md:inline-flex"
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="h-5 w-5" />
+              ) : (
+                <PanelLeftOpen className="h-5 w-5" />
+              )}
+            </button>
 
-        <nav className="flex-1 space-y-1 p-3">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left text-sm font-semibold transition ${
-                  active
-                    ? 'bg-indigo-50 text-indigo-700'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {item.label}
-                </span>
-                {item.badge !== undefined && item.badge > 0 && (
-                  <span className="rounded-full bg-indigo-600 px-2 py-0.5 text-[10px] font-bold text-white">
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
+            <div className="flex items-center gap-2">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+                <Mail className="h-4 w-4" />
+              </div>
+              <span className="text-sm font-extrabold tracking-tight text-slate-900">
+                BulkMail Studio
+              </span>
+            </div>
 
-        {/* Desktop LAN Card */}
-        <div className="m-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-          <div className="flex items-center gap-1.5 font-bold text-slate-800">
-            <Smartphone className="h-3.5 w-3.5 text-indigo-600" />
-            Mobile LAN URL
+            {/* Inline navigation when desktop sidebar is collapsed */}
+            {!sidebarOpen && (
+              <nav className="ml-3 hidden items-center gap-1 md:flex">
+                {navItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveTab(item.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                        active
+                          ? 'bg-indigo-600 text-white shadow-sm'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {item.shortLabel}
+                    </button>
+                  );
+                })}
+              </nav>
+            )}
           </div>
-          <p className="mt-1 break-all font-mono text-[11px] text-indigo-700">
-            {primaryLanUrl ?? `http://localhost:${systemStatus?.port ?? 3000}`}
-          </p>
-          <div className="mt-2 flex items-center gap-1.5 text-[11px] font-semibold">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                systemStatus?.globalPaused ? 'bg-amber-500' : 'bg-emerald-500'
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={copyLanUrl}
+              title="Click to copy LAN URL for mobile"
+              className="hidden items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 lg:inline-flex"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-indigo-600" />
+              <span className="font-mono">{primaryLanUrl}</span>
+              <Copy className="h-3 w-3 text-slate-400" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('senders')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold transition ${
+                systemStatus?.globalPaused
+                  ? 'bg-amber-100 text-amber-900 hover:bg-amber-200'
+                  : (systemStatus?.enabledSenders ?? 0) === 0
+                    ? 'bg-rose-100 text-rose-800 hover:bg-rose-200'
+                    : 'bg-emerald-100 text-emerald-800 hover:bg-emerald-200'
               }`}
-            />
-            {systemStatus?.globalPaused ? 'Global Pause Active' : 'Sender Engine Ready'}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  systemStatus?.globalPaused
+                    ? 'bg-amber-600'
+                    : (systemStatus?.enabledSenders ?? 0) === 0
+                      ? 'bg-rose-600'
+                      : 'bg-emerald-600'
+                }`}
+              />
+              {systemStatus?.globalPaused
+                ? 'Sending Paused'
+                : `${systemStatus?.enabledSenders ?? 0} From Active`}
+            </button>
           </div>
         </div>
-      </aside>
-
-      {/* MOBILE TOP BAR */}
-      <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/95 px-4 py-2.5 backdrop-blur md:hidden">
-        <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
-            <Mail className="h-4 w-4" />
-          </div>
-          <span className="text-sm font-extrabold text-slate-900">BulkMail Studio</span>
-        </div>
-        <button
-          type="button"
-          onClick={() => setActiveTab('senders')}
-          className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold ${
-            systemStatus?.globalPaused
-              ? 'bg-amber-100 text-amber-900'
-              : 'bg-emerald-100 text-emerald-800'
-          }`}
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              systemStatus?.globalPaused ? 'bg-amber-600' : 'bg-emerald-600'
-            }`}
-          />
-          {systemStatus?.globalPaused
-            ? 'Paused'
-            : `${systemStatus?.enabledSenders ?? 0} Senders`}
-        </button>
       </header>
 
-      {/* MAIN CONTENT */}
-      <main className="flex-1 pb-24 md:pb-8">
-        <div className="mx-auto max-w-6xl p-3.5 sm:p-6">
+      {/* UNIFIED WORKSPACE BODY (Collapsible nav integrated directly in body canvas) */}
+      <div className="mx-auto flex w-full max-w-7xl flex-1 gap-6 px-3.5 pb-24 pt-4 sm:px-6 sm:pt-5 md:pb-8">
+        <aside
+          className={`hidden shrink-0 transition-all duration-200 md:block ${
+            sidebarOpen ? 'w-56 opacity-100' : '-mr-6 w-0 overflow-hidden opacity-0'
+          }`}
+        >
+          <div className="sticky top-20 space-y-4">
+            <nav className="space-y-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-sm font-semibold transition ${
+                      active
+                        ? 'bg-white text-indigo-700 shadow-sm ring-1 ring-slate-200/80'
+                        : 'text-slate-600 hover:bg-white/60 hover:text-slate-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 truncate">
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                          active
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-200/80 text-slate-700'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="rounded-xl bg-white/75 p-3 text-xs ring-1 ring-slate-200/70">
+              <div className="font-semibold text-slate-600">Sent Today</div>
+              <div className="mt-1 text-base font-bold text-slate-900">
+                {systemStatus?.totalSentToday ?? 0}{' '}
+                <span className="text-xs font-normal text-slate-500">
+                  / {systemStatus?.totalDailyCapacity ?? 0} cap
+                </span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <main className="min-w-0 flex-1">
           {loading ? (
             <div className="py-16 text-center text-sm text-slate-500">
               Loading BulkMail Studio...
@@ -241,6 +308,7 @@ export const App: React.FC = () => {
               {activeTab === 'campaigns' && (
                 <CampaignsView
                   campaigns={campaigns}
+                  senders={senders}
                   systemStatus={systemStatus}
                   onRefresh={refreshAll}
                   onGoCompose={() => setActiveTab('compose')}
@@ -251,10 +319,12 @@ export const App: React.FC = () => {
                 <ComposeView
                   lists={lists}
                   senders={senders}
+                  presets={presets}
                   templates={templates}
                   aiConfig={aiConfig}
                   onRefresh={refreshAll}
                   onCampaignCreated={() => setActiveTab('campaigns')}
+                  onGoSenders={() => setActiveTab('senders')}
                   onToast={showToast}
                 />
               )}
@@ -285,8 +355,8 @@ export const App: React.FC = () => {
               )}
             </>
           )}
-        </div>
-      </main>
+        </main>
+      </div>
 
       {/* MOBILE BOTTOM TAB BAR */}
       <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white md:hidden">
@@ -303,7 +373,7 @@ export const App: React.FC = () => {
               }`}
             >
               <Icon className="mb-0.5 h-5 w-5" />
-              <span>{item.mobileLabel}</span>
+              <span>{item.shortLabel}</span>
             </button>
           );
         })}

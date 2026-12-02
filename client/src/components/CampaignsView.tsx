@@ -14,12 +14,14 @@ import {
 import type {
   CampaignDTO,
   CampaignJobDTO,
+  SenderDTO,
   SystemStatusDTO,
 } from '../../../shared/types';
 import { api } from '../api';
 
 interface CampaignsViewProps {
   campaigns: CampaignDTO[];
+  senders: SenderDTO[];
   systemStatus: SystemStatusDTO | null;
   onRefresh: () => Promise<void>;
   onGoCompose: () => void;
@@ -28,6 +30,7 @@ interface CampaignsViewProps {
 
 export const CampaignsView: React.FC<CampaignsViewProps> = ({
   campaigns,
+  senders,
   systemStatus,
   onRefresh,
   onGoCompose,
@@ -98,6 +101,16 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
       default:
         return 'bg-slate-100 text-slate-600 border-slate-200';
     }
+  };
+
+  const describeFromSenders = (senderIds: number[]) => {
+    if (senderIds.length === 0) {
+      return `All active senders (${senders.filter((s) => s.enabled).length})`;
+    }
+    const matched = senderIds
+      .map((id) => senders.find((s) => s.id === id)?.email ?? `Sender #${id}`);
+    if (matched.length === 1) return matched[0];
+    return `${matched.length} senders (${matched.slice(0, 2).join(', ')}${matched.length > 2 ? '…' : ''})`;
   };
 
   return (
@@ -185,7 +198,17 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               100,
               Math.round((doneCount / Math.max(1, c.totalJobs)) * 100)
             );
-            return (
+            const describeFromSenders = (senderIds: number[]) => {
+    if (senderIds.length === 0) {
+      return `All active senders (${senders.filter((s) => s.enabled).length})`;
+    }
+    const matched = senderIds
+      .map((id) => senders.find((s) => s.id === id)?.email ?? `Sender #${id}`);
+    if (matched.length === 1) return matched[0];
+    return `${matched.length} senders (${matched.slice(0, 2).join(', ')}${matched.length > 2 ? '…' : ''})`;
+  };
+
+  return (
               <div
                 key={c.id}
                 className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5"
@@ -204,7 +227,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       </span>
                     </div>
                     <p className="mt-1 truncate text-xs text-slate-500">
-                      List: {c.listName} · Subject: {c.subjectTemplate}
+                      <strong>From:</strong> {describeFromSenders(c.senderIds)} →{' '}
+                      <strong>To:</strong> {c.listName} · <strong>Subject:</strong>{' '}
+                      {c.subjectTemplate}
                     </p>
                   </div>
 
