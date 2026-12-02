@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BookOpen,
   CheckCircle2,
   Copy,
   FileSpreadsheet,
@@ -26,6 +27,7 @@ import type {
   TemplateDTO,
 } from '../../shared/types';
 import { api, UnauthorizedError } from './api';
+import { AboutView } from './components/AboutView';
 import { AISettingsView } from './components/AISettingsView';
 import { CampaignsView } from './components/CampaignsView';
 import { ComposeView } from './components/ComposeView';
@@ -33,7 +35,7 @@ import { ListsView } from './components/ListsView';
 import { SendersView } from './components/SendersView';
 import { copyTextToClipboard } from './utils/clipboard';
 
-type TabId = 'campaigns' | 'compose' | 'lists' | 'senders' | 'ai';
+type TabId = 'campaigns' | 'compose' | 'lists' | 'senders' | 'ai' | 'about';
 
 export type ComposerSeed =
   | { mode: 'edit'; campaign: CampaignDTO }
@@ -218,6 +220,12 @@ export const App: React.FC = () => {
       shortLabel: 'AI / LAN',
       icon: Settings2,
     },
+    {
+      id: 'about',
+      label: 'About & Guide',
+      shortLabel: 'Guide',
+      icon: BookOpen,
+    },
   ];
 
   const primaryLanUrl =
@@ -373,6 +381,20 @@ export const App: React.FC = () => {
                 <Lock className="h-3.5 w-3.5" />
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('about')}
+              title="About & User Guide"
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-semibold transition ${
+                activeTab === 'about'
+                  ? 'border-indigo-600 bg-indigo-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Guide</span>
+            </button>
           </div>
         </div>
       </header>
@@ -503,6 +525,14 @@ export const App: React.FC = () => {
                   onToast={showToast}
                 />
               )}
+              {activeTab === 'about' && (
+                <AboutView
+                  onGoCompose={() => setActiveTab('compose')}
+                  onGoSenders={() => setActiveTab('senders')}
+                  onGoLists={() => setActiveTab('lists')}
+                  onGoSettings={() => setActiveTab('ai')}
+                />
+              )}
             </>
           )}
         </main>
@@ -510,7 +540,9 @@ export const App: React.FC = () => {
 
       {/* MOBILE BOTTOM TAB BAR */}
       <nav className="safe-bottom fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white md:hidden">
-        {navItems.map((item) => {
+        {navItems
+          .filter((item) => item.id !== 'about')
+          .map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
           return (
