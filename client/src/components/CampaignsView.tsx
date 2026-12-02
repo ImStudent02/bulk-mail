@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -36,9 +36,14 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   onGoCompose,
   onToast,
 }) => {
-  const [selectedCampaign, setSelectedCampaign] = useState<CampaignDTO | null>(null);
+  const [selectedCampaignId, setSelectedCampaignId] = useState<number | null>(null);
   const [jobs, setJobs] = useState<CampaignJobDTO[]>([]);
   const [loadingJobs, setLoadingJobs] = useState(false);
+
+  const selectedCampaign = useMemo(
+    () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
+    [campaigns, selectedCampaignId]
+  );
 
   const loadJobs = async (campaignId: number) => {
     setLoadingJobs(true);
@@ -53,11 +58,9 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   };
 
   useEffect(() => {
-    if (!selectedCampaign) return;
-    const latest = campaigns.find((c) => c.id === selectedCampaign.id);
-    if (latest) setSelectedCampaign(latest);
-    void loadJobs(selectedCampaign.id);
-  }, [campaigns, selectedCampaign?.id]);
+    if (!selectedCampaignId) return;
+    void loadJobs(selectedCampaignId);
+  }, [campaigns, selectedCampaignId]);
 
   const handleAction = async (
     action: 'start' | 'pause' | 'resume' | 'stop' | 'retry',
@@ -79,7 +82,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     if (!confirm(`Delete campaign "${c.name}" and its logs?`)) return;
     try {
       await api.deleteCampaign(c.id);
-      if (selectedCampaign?.id === c.id) setSelectedCampaign(null);
+      if (selectedCampaignId === c.id) setSelectedCampaignId(null);
       await onRefresh();
       onToast('Campaign deleted.');
     } catch (err) {
@@ -283,7 +286,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setSelectedCampaign(c);
+                        setSelectedCampaignId(c.id);
                         void loadJobs(c.id);
                       }}
                       className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
@@ -348,7 +351,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedCampaign(null)}
+                onClick={() => setSelectedCampaignId(null)}
                 className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
               >
                 <X className="h-5 w-5" />

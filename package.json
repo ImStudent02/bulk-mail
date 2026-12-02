@@ -4,8 +4,8 @@
   "private": true,
   "description": "Free LAN-ready bulk email web app with multi-sender rotation, Excel/DOCX uploads, and pluggable AI rewriting.",
   "scripts": {
-    "dev": "concurrently -k -n SERVER,CLIENT -c blue,green \"tsx watch server/index.ts\" \"vite --host 0.0.0.0\"",
-    "dev:server": "tsx watch server/index.ts",
+    "dev": "concurrently -k -n SERVER,CLIENT -c blue,green \"tsx watch --exclude data/** --exclude dist/** --exclude client/** server/index.ts\" \"vite --host 0.0.0.0\"",
+    "dev:server": "tsx watch --exclude data/** --exclude dist/** --exclude client/** server/index.ts",
     "dev:client": "vite --host 0.0.0.0",
     "build:server": "tsc -p tsconfig.server.json",
     "build:client": "vite build",

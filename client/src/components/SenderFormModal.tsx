@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -82,8 +82,18 @@ export const SenderFormModal: React.FC<SenderFormModalProps> = ({
     message: string;
   } | null>(null);
 
+  const initKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initKeyRef.current = null;
+      return;
+    }
+    const key = `${editingSender?.id ?? 'new'}`;
+    if (initKeyRef.current === key) {
+      return;
+    }
+    initKeyRef.current = key;
     const initial = buildInitialForm(presets, editingSender);
     setForm(initial);
     setShowAdvanced(initial.providerPreset === 'custom');

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -59,6 +59,8 @@ export const App: React.FC = () => {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const liveSnapshotRef = useRef('');
+
   const refreshAll = useCallback(async () => {
     try {
       const [statusRes, sendersRes, presetsRes, listsRes, suppRes, tplRes, campRes, aiRes] =
@@ -72,6 +74,7 @@ export const App: React.FC = () => {
           api.listCampaigns(),
           api.getAIConfig(),
         ]);
+      liveSnapshotRef.current = JSON.stringify([statusRes, sendersRes, campRes]);
       setSystemStatus(statusRes);
       setSenders(sendersRes);
       setPresets(presetsRes);
@@ -87,13 +90,33 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const pollLiveState = useCallback(async () => {
+    try {
+      const [statusRes, sendersRes, campRes] = await Promise.all([
+        api.getSystemStatus(),
+        api.listSenders(),
+        api.listCampaigns(),
+      ]);
+      const nextSnap = JSON.stringify([statusRes, sendersRes, campRes]);
+      if (nextSnap === liveSnapshotRef.current) {
+        return;
+      }
+      liveSnapshotRef.current = nextSnap;
+      setSystemStatus(statusRes);
+      setSenders(sendersRes);
+      setCampaigns(campRes);
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, []);
+
   useEffect(() => {
     void refreshAll();
     const interval = setInterval(() => {
-      void refreshAll();
-    }, 3000);
+      void pollLiveState();
+    }, 4000);
     return () => clearInterval(interval);
-  }, [refreshAll]);
+  }, [refreshAll, pollLiveState]);
 
   const navItems: Array<{
     id: TabId;

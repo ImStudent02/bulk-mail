@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -59,8 +59,11 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   const [sandboxPreviews, setSandboxPreviews] = useState<PreviewOutputItem[]>([]);
   const [runningSandbox, setRunningSandbox] = useState(false);
 
+  const hydratedRef = useRef(false);
+
   useEffect(() => {
-    if (!aiConfig) return;
+    if (!aiConfig || hydratedRef.current) return;
+    hydratedRef.current = true;
     setMode(aiConfig.mode);
     setProviderName(aiConfig.providerName);
     setEndpointUrl(aiConfig.endpointUrl);

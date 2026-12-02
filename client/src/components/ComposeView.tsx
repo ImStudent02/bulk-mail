@@ -708,6 +708,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = '';
                   if (file) void handleUploadBodyFile(file);
                 }}
               />
