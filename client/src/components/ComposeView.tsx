@@ -1423,8 +1423,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                   Email Versions (Sent Randomly)
                 </h3>
                 <p className="text-xs text-slate-600">
-                  Create a few versions once, check them below, and we&apos;ll pick one randomly
-                  for each email.
+                  Check the versions you want to include. We&apos;ll pick one randomly for each
+                  email.
                 </p>
               </div>
               <span
@@ -1434,7 +1434,11 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     : 'bg-amber-100 text-amber-800'
                 }`}
               >
-                {approvedVariants.length} ready to send
+                {validatedVariants.length === 0
+                  ? '0 versions'
+                  : approvedVariants.length > 0
+                    ? `${approvedVariants.length} of ${validatedVariants.length} included`
+                    : `0 of ${validatedVariants.length} included`}
               </span>
             </div>
 
@@ -1490,9 +1494,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                     <button
                       type="button"
                       onClick={handleApproveAllValid}
-                      className="font-semibold text-emerald-700 hover:underline"
+                      className={`font-semibold hover:underline ${
+                        approvedVariants.length === 0
+                          ? 'rounded-lg bg-emerald-600 px-2.5 py-1 text-white no-underline hover:bg-emerald-700 hover:no-underline'
+                          : 'text-emerald-700'
+                      }`}
                     >
-                      Approve all ready
+                      Include all
                     </button>
                     <button
                       type="button"
@@ -1576,8 +1584,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                               <AlertTriangle className="h-3 w-3" /> Check text
                             </span>
                           ) : (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                              <CheckCircle2 className="h-3 w-3" /> Ready
+                            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                              <CheckCircle2 className="h-3 w-3 text-emerald-600" /> Links &amp; tags OK
                             </span>
                           )}
                         </div>
@@ -1593,19 +1601,23 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                             <Edit3 className="h-3 w-3" />
                             {isEditingThis ? 'Done' : 'Edit'}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateVariant(v.id, { approved: !v.approved })
-                            }
-                            className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                          <label
+                            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 font-semibold transition ${
                               v.approved
-                                ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                : 'border border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
+                                ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
+                                : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50'
                             }`}
                           >
-                            {v.approved ? '✓ Use' : 'Skipped'}
-                          </button>
+                            <input
+                              type="checkbox"
+                              checked={v.approved}
+                              onChange={(e) =>
+                                handleUpdateVariant(v.id, { approved: e.target.checked })
+                              }
+                              className="h-3.5 w-3.5 rounded text-emerald-600 focus:ring-emerald-500"
+                            />
+                            <span>{v.approved ? 'Included' : 'Include'}</span>
+                          </label>
                           <button
                             type="button"
                             onClick={() => {
