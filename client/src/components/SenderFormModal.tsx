@@ -40,6 +40,12 @@ const buildInitialForm = (
       smtpUser: editingSender.smtpUser,
       smtpPass: '',
       dailyLimit: editingSender.dailyLimit,
+      warmupEnabled: editingSender.warmupEnabled,
+      warmupBaseLimit: editingSender.warmupBaseLimit,
+      warmupDailyIncrement: editingSender.warmupDailyIncrement,
+      imapHost: editingSender.imapHost,
+      imapPort: editingSender.imapPort,
+      imapSecure: editingSender.imapSecure,
       minDelaySec: editingSender.minDelaySec,
       maxDelaySec: editingSender.maxDelaySec,
       enabled: editingSender.enabled,
@@ -57,6 +63,12 @@ const buildInitialForm = (
     smtpUser: '',
     smtpPass: '',
     dailyLimit: gmail?.defaultDailyLimit ?? 50,
+    warmupEnabled: false,
+    warmupBaseLimit: 10,
+    warmupDailyIncrement: 5,
+    imapHost: gmail?.imapHost ?? 'imap.gmail.com',
+    imapPort: gmail?.imapPort ?? 993,
+    imapSecure: gmail?.imapSecure ?? true,
     minDelaySec: 15,
     maxDelaySec: 45,
     enabled: true,
@@ -112,6 +124,9 @@ export const SenderFormModal: React.FC<SenderFormModalProps> = ({
       smtpHost: preset?.smtpHost ?? prev.smtpHost,
       smtpPort: preset?.smtpPort ?? prev.smtpPort,
       smtpSecure: preset?.smtpSecure ?? prev.smtpSecure,
+      imapHost: preset?.imapHost ?? prev.imapHost,
+      imapPort: preset?.imapPort ?? prev.imapPort,
+      imapSecure: preset?.imapSecure ?? prev.imapSecure,
       dailyLimit: preset?.defaultDailyLimit ?? prev.dailyLimit,
     }));
     if (presetId === 'custom') {
@@ -297,9 +312,62 @@ export const SenderFormModal: React.FC<SenderFormModalProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Gradual Sender Warmup */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.warmupEnabled)}
+                  onChange={(e) => setForm({ ...form, warmupEnabled: e.target.checked })}
+                  className="h-4 w-4 rounded text-indigo-600"
+                />
+                Gradual Warmup (start slow and increase daily up to {form.dailyLimit}/day)
+              </label>
+              {form.warmupEnabled && (
+                <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Day 1 Start Limit
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={form.dailyLimit}
+                      value={form.warmupBaseLimit ?? 10}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          warmupBaseLimit: Number(e.target.value) || 10,
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Daily Increase (+/day)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={form.warmupDailyIncrement ?? 5}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          warmupDailyIncrement: Number(e.target.value) || 5,
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* Collapsible Advanced SMTP Settings */}
+          {/* Collapsible Advanced SMTP & IMAP Settings */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70">
             <button
               type="button"
@@ -307,7 +375,7 @@ export const SenderFormModal: React.FC<SenderFormModalProps> = ({
               className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-semibold text-slate-700"
             >
               <span>
-                Advanced SMTP & Speed Settings{' '}
+                Advanced SMTP, IMAP & Speed{' '}
                 <span className="font-normal text-slate-500">
                   ({form.smtpHost || 'custom'}:{form.smtpPort} · {form.minDelaySec}–
                   {form.maxDelaySec}s delay)
@@ -415,6 +483,42 @@ export const SenderFormModal: React.FC<SenderFormModalProps> = ({
                     />
                     SSL (465)
                   </label>
+                </div>
+
+                {/* Optional IMAP Settings for Bounce / Reply Sync */}
+                <div className="border-t border-slate-200 pt-2.5">
+                  <div className="mb-1.5 text-[11px] font-semibold text-slate-600">
+                    Optional IMAP (for Sync Bounces & Unsubscribe Replies)
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      placeholder="IMAP host (e.g. imap.gmail.com)"
+                      value={form.imapHost ?? ''}
+                      onChange={(e) => setForm({ ...form, imapHost: e.target.value })}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs sm:col-span-2"
+                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={form.imapPort ?? 993}
+                        onChange={(e) =>
+                          setForm({ ...form, imapPort: Number(e.target.value) || 993 })
+                        }
+                        className="w-20 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
+                      />
+                      <label className="flex items-center gap-1 text-[11px] text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={form.imapSecure !== false}
+                          onChange={(e) =>
+                            setForm({ ...form, imapSecure: e.target.checked })
+                          }
+                        />
+                        TLS
+                      </label>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}

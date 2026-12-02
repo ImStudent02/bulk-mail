@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Copy,
   FileSpreadsheet,
+  Lock,
   Mail,
   PanelLeftClose,
   PanelLeftOpen,
@@ -11,6 +12,7 @@ import {
   Send,
   Settings2,
   Smartphone,
+  Unlock,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -23,7 +25,7 @@ import type {
   SystemStatusDTO,
   TemplateDTO,
 } from '../../shared/types';
-import { api } from './api';
+import { api, UnauthorizedError } from './api';
 import { AISettingsView } from './components/AISettingsView';
 import { CampaignsView } from './components/CampaignsView';
 import { ComposeView } from './components/ComposeView';
@@ -51,6 +53,10 @@ export const App: React.FC = () => {
   const [campaigns, setCampaigns] = useState<CampaignDTO[]>([]);
   const [aiConfig, setAiConfig] = useState<AIConfigDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [locked, setLocked] = useState(false);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     type: 'success' | 'error';
@@ -90,14 +96,20 @@ export const App: React.FC = () => {
       setTemplates(tplRes);
       setCampaigns(campRes);
       setAiConfig(aiRes);
+      setLocked(false);
     } catch (err) {
-      console.error('Failed to refresh state', err);
+      if (err instanceof UnauthorizedError) {
+        setLocked(true);
+      } else {
+        console.error('Failed to refresh state', err);
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
   const pollLiveState = useCallback(async () => {
+    if (locked) return;
     try {
       const [statusRes, sendersRes, campRes] = await Promise.all([
         api.getSystemStatus(),
@@ -112,18 +124,60 @@ export const App: React.FC = () => {
       setSystemStatus(statusRes);
       setSenders(sendersRes);
       setCampaigns(campRes);
-    } catch {
-      // Ignore transient poll errors
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setLocked(true);
+      }
     }
-  }, []);
+  }, [locked]);
 
   useEffect(() => {
-    void refreshAll();
+    let active = true;
+    const init = async () => {
+      try {
+        const auth = await api.getAuthStatus();
+        if (!active) return;
+        if (auth.passcodeEnabled && !auth.authenticated) {
+          setLocked(true);
+          setLoading(false);
+          return;
+        }
+      } catch {
+        // Proceed to normal load
+      }
+      if (active) await refreshAll();
+    };
+    void init();
     const interval = setInterval(() => {
       void pollLiveState();
     }, 4000);
-    return () => clearInterval(interval);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, [refreshAll, pollLiveState]);
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUnlocking(true);
+    setAuthError(null);
+    try {
+      await api.loginPasscode(passcodeInput);
+      setPasscodeInput('');
+      setLocked(false);
+      setLoading(true);
+      await refreshAll();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Incorrect passcode');
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const handleLockApp = async () => {
+    await api.logoutPasscode().catch(() => {});
+    setLocked(true);
+  };
 
   const navItems: Array<{
     id: TabId;
@@ -173,6 +227,49 @@ export const App: React.FC = () => {
     const ok = await copyTextToClipboard(primaryLanUrl);
     showToast(ok ? `Copied LAN URL: ${primaryLanUrl}` : `LAN URL: ${primaryLanUrl}`);
   };
+
+  if (locked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 text-slate-900">
+        <form
+          onSubmit={handleUnlock}
+          className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-md"
+        >
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-600 text-white shadow-sm">
+            <Lock className="h-6 w-6" />
+          </div>
+          <h1 className="mt-4 text-center text-lg font-bold text-slate-900">
+            BulkMail Studio Locked
+          </h1>
+          <p className="mt-1 text-center text-xs text-slate-500">
+            Enter your app passcode to manage senders, lists, and campaigns.
+          </p>
+          <input
+            type="password"
+            required
+            autoFocus
+            placeholder="Enter passcode..."
+            value={passcodeInput}
+            onChange={(e) => setPasscodeInput(e.target.value)}
+            className="mt-4 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-indigo-500 focus:outline-none"
+          />
+          {authError && (
+            <p className="mt-2 text-center text-xs font-medium text-rose-600">
+              {authError}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={unlocking}
+            className="mt-4 inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
+          >
+            <Unlock className="h-4 w-4" />
+            {unlocking ? 'Unlocking...' : 'Unlock Studio'}
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-100/70 text-slate-900">
@@ -265,6 +362,17 @@ export const App: React.FC = () => {
                 ? 'Sending Paused'
                 : `${systemStatus?.enabledSenders ?? 0} From Active`}
             </button>
+
+            {systemStatus?.passcodeEnabled && (
+              <button
+                type="button"
+                onClick={handleLockApp}
+                title="Lock BulkMail Studio"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+              >
+                <Lock className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       </header>

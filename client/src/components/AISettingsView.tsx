@@ -4,7 +4,10 @@ import {
   Copy,
   Cpu,
   Laptop,
+  Lock,
+  QrCode,
   Save,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Wand2,
@@ -59,6 +62,67 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
   );
   const [sandboxPreviews, setSandboxPreviews] = useState<PreviewOutputItem[]>([]);
   const [runningSandbox, setRunningSandbox] = useState(false);
+
+  // QR Code & Security Passcode
+  const [selectedQrUrl, setSelectedQrUrl] = useState<string>('');
+  const [qrSvg, setQrSvg] = useState<string>('');
+  const [newPasscode, setNewPasscode] = useState('');
+  const [savingPasscode, setSavingPasscode] = useState(false);
+
+  useEffect(() => {
+    const first =
+      systemStatus?.lanUrls?.[0] ||
+      (systemStatus ? `http://localhost:${systemStatus.port}` : '');
+    if (first && !selectedQrUrl) {
+      setSelectedQrUrl(first);
+    }
+  }, [systemStatus, selectedQrUrl]);
+
+  useEffect(() => {
+    if (!selectedQrUrl) return;
+    let active = true;
+    api
+      .getQrSvg(selectedQrUrl)
+      .then((res) => {
+        if (active) setQrSvg(res.svg);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedQrUrl]);
+
+  const handleSavePasscode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPasscode.trim().length < 4) {
+      onToast('Passcode must be at least 4 characters.', 'error');
+      return;
+    }
+    setSavingPasscode(true);
+    try {
+      await api.setPasscode(newPasscode.trim());
+      setNewPasscode('');
+      await onRefresh();
+      onToast('App passcode enabled.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to set passcode', 'error');
+    } finally {
+      setSavingPasscode(false);
+    }
+  };
+
+  const handleDisablePasscode = async () => {
+    setSavingPasscode(true);
+    try {
+      await api.setPasscode(null);
+      await onRefresh();
+      onToast('App passcode disabled.');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to remove passcode', 'error');
+    } finally {
+      setSavingPasscode(false);
+    }
+  };
 
   const hydratedRef = useRef(false);
 
@@ -200,52 +264,139 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* LAN Access Card */}
+      {/* LAN Access & QR Card */}
       <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 to-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div className="flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                <Smartphone className="h-5 w-5 text-indigo-600" />
+                Local LAN Access (Desktop + Mobile)
+              </h2>
+              <span className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700">
+                <Laptop className="h-4 w-4" /> Port {systemStatus?.port ?? 3000}
+              </span>
+            </div>
+            <p className="mt-0.5 text-sm text-slate-600">
+              Tap a URL to preview its QR code for your phone camera, or click Copy:
+            </p>
+
+            <div className="mt-3 flex flex-wrap gap-2">
+              {[
+                `http://localhost:${systemStatus?.port ?? 3000}`,
+                ...(systemStatus?.lanUrls ?? []),
+              ].map((url) => {
+                const isSelected = selectedQrUrl === url;
+                return (
+                  <div
+                    key={url}
+                    className={`inline-flex items-center overflow-hidden rounded-xl border text-xs font-semibold ${
+                      isSelected
+                        ? 'border-indigo-600 bg-indigo-50 text-indigo-900'
+                        : 'border-slate-200 bg-white text-slate-800'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedQrUrl(url)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 font-mono hover:bg-indigo-50/70"
+                      title="Show QR code for this URL"
+                    >
+                      <QrCode className="h-3.5 w-3.5 text-indigo-600" />
+                      {url}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyText(url)}
+                      title="Copy URL"
+                      className="border-l border-slate-200 px-2.5 py-2 hover:bg-slate-100"
+                    >
+                      <Copy className="h-3.5 w-3.5 text-slate-500" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="mt-2.5 text-xs text-slate-500">
+              Tip: If your office router isolates Wi-Fi from wired LAN, install Tailscale on
+              your phone and select the <code className="font-mono">100.x</code> URL above.
+            </p>
+          </div>
+
+          {qrSvg && (
+            <div className="flex shrink-0 flex-col items-center rounded-2xl border border-indigo-200 bg-white p-3 shadow-sm">
+              <img
+                src={`data:image/svg+xml;utf8,${encodeURIComponent(qrSvg)}`}
+                alt={`QR code for ${selectedQrUrl}`}
+                className="h-36 w-36"
+              />
+              <span className="mt-1.5 max-w-[160px] truncate font-mono text-[10px] font-semibold text-slate-600">
+                {selectedQrUrl}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* App Passcode Security Card */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-              <Smartphone className="h-5 w-5 text-indigo-600" />
-              Local LAN Access (Desktop + Mobile)
+              <Lock className="h-5 w-5 text-indigo-600" />
+              App Passcode Lock (Optional)
             </h2>
             <p className="mt-0.5 text-sm text-slate-600">
-              Open any of these URLs on your phone or tablet connected to the same Wi-Fi /
-              LAN network:
+              Protect your SMTP credentials and email lists when sharing on an office LAN or
+              tunnel.
             </p>
           </div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-indigo-700">
-            <Laptop className="h-4 w-4" /> Port {systemStatus?.port ?? 3000}
-          </div>
-        </div>
-
-        <div className="mt-3 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() =>
-              copyText(`http://localhost:${systemStatus?.port ?? 3000}`)
-            }
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs font-semibold text-slate-800 hover:bg-slate-50"
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${
+              systemStatus?.passcodeEnabled
+                ? 'bg-emerald-100 text-emerald-800'
+                : 'bg-slate-100 text-slate-600'
+            }`}
           >
-            http://localhost:{systemStatus?.port ?? 3000}
-            <Copy className="h-3.5 w-3.5 text-slate-400" />
-          </button>
-
-          {(systemStatus?.lanUrls ?? []).map((url) => (
-            <button
-              key={url}
-              type="button"
-              onClick={() => copyText(url)}
-              className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 py-2 font-mono text-xs font-semibold text-indigo-800 hover:bg-indigo-50"
-            >
-              {url}
-              <Copy className="h-3.5 w-3.5 text-indigo-500" />
-            </button>
-          ))}
+            <ShieldCheck className="h-3.5 w-3.5" />
+            {systemStatus?.passcodeEnabled ? 'Passcode Enabled' : 'No Passcode Set'}
+          </span>
         </div>
-        <p className="mt-2 text-xs text-slate-500">
-          Tip: On Windows, if your phone cannot connect over Wi-Fi, allow Node.js through
-          Windows Defender Firewall on Private Networks.
-        </p>
+
+        <form
+          onSubmit={handleSavePasscode}
+          className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center"
+        >
+          <input
+            type="password"
+            minLength={4}
+            placeholder={
+              systemStatus?.passcodeEnabled
+                ? 'Enter new passcode to change (4+ chars)...'
+                : 'Set a passcode (4+ chars)...'
+            }
+            value={newPasscode}
+            onChange={(e) => setNewPasscode(e.target.value)}
+            className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={savingPasscode || newPasscode.trim().length < 4}
+            className="min-h-[40px] rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {systemStatus?.passcodeEnabled ? 'Update Passcode' : 'Enable Passcode'}
+          </button>
+          {systemStatus?.passcodeEnabled && (
+            <button
+              type="button"
+              disabled={savingPasscode}
+              onClick={handleDisablePasscode}
+              className="min-h-[40px] rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-100"
+            >
+              Remove Lock
+            </button>
+          )}
+        </form>
       </div>
 
       {/* Pluggable AI Config */}

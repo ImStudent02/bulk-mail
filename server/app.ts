@@ -3,6 +3,8 @@ import path from 'node:path';
 import cors from 'cors';
 import express, { Express, NextFunction, Request, Response } from 'express';
 import multer from 'multer';
+import QRCode from 'qrcode';
+import { lintCampaignContent } from '../shared/contentLint';
 import {
   AIConfigUpdateInput,
   AIMode,
@@ -12,7 +14,15 @@ import {
   SenderUpsertInput,
 } from '../shared/types';
 import { createAIProvider, prepareEmailContent } from './ai/providers';
+import {
+  createSessionToken,
+  extractSessionCookie,
+  SESSION_COOKIE_NAME,
+  verifySessionToken,
+} from './auth';
 import { AppDatabase, InternalSenderRecord } from './db';
+import { checkSenderDomainDns } from './deliverability/dnsCheck';
+import { syncSenderImapInbox } from './deliverability/imapSync';
 import {
   removeUnreferencedAttachments,
   resolveAttachmentFiles,
@@ -47,17 +57,100 @@ function parseIdParam(raw: unknown): number | null {
 export function createApp(deps: AppDependencies): Express {
   const { db, transport, worker, port } = deps;
   const uploadsDir = deps.uploadsDir || path.resolve(process.cwd(), 'uploads');
+  const sessionSecret = db.getOrCreateSessionSecret();
   const app = express();
 
-  app.use(cors());
+  app.use(cors({ origin: true, credentials: true }));
   app.use(express.json({ limit: '5mb' }));
   app.use(express.urlencoded({ extended: true }));
 
-  // -------------------- System & LAN Status --------------------
+  const isAuthenticatedRequest = (req: Request): boolean => {
+    if (!db.isPasscodeEnabled()) return true;
+    const token = extractSessionCookie(req);
+    return verifySessionToken(token, sessionSecret);
+  };
+
+  // -------------------- Auth & Health (Always reachable) --------------------
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, timestamp: new Date().toISOString() });
   });
+
+  app.get('/api/auth/status', (req, res) => {
+    res.json({
+      passcodeEnabled: db.isPasscodeEnabled(),
+      authenticated: isAuthenticatedRequest(req),
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!db.isPasscodeEnabled()) {
+      res.json({ ok: true, authenticated: true });
+      return;
+    }
+    const passcode = String(req.body?.passcode ?? '');
+    if (!db.verifyPasscode(passcode)) {
+      res.status(401).json({ error: 'Incorrect passcode.' });
+      return;
+    }
+    const token = createSessionToken(sessionSecret);
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}`
+    );
+    res.json({ ok: true, authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+    );
+    res.json({ ok: true });
+  });
+
+  // Passcode guard for all other /api routes except public unsubscribe
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/unsubscribe') {
+      next();
+      return;
+    }
+    if (!isAuthenticatedRequest(req)) {
+      res.status(401).json({ error: 'Passcode required' });
+      return;
+    }
+    next();
+  });
+
+  app.put('/api/auth/passcode', (req, res) => {
+    const rawPasscode = req.body?.passcode;
+    const nextPasscode =
+      typeof rawPasscode === 'string' && rawPasscode.trim() !== ''
+        ? rawPasscode.trim()
+        : null;
+
+    if (nextPasscode && nextPasscode.length < 4) {
+      res.status(400).json({ error: 'Passcode must be at least 4 characters.' });
+      return;
+    }
+
+    db.setPasscode(nextPasscode);
+    if (nextPasscode) {
+      const token = createSessionToken(sessionSecret);
+      res.setHeader(
+        'Set-Cookie',
+        `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}`
+      );
+    } else {
+      res.setHeader(
+        'Set-Cookie',
+        `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+      );
+    }
+    res.json({ passcodeEnabled: db.isPasscodeEnabled() });
+  });
+
+  // -------------------- System, QR & LAN Status --------------------
 
   app.get('/api/system/status', (_req, res) => {
     const senders = db.listSenders();
@@ -67,12 +160,37 @@ export function createApp(deps: AppDependencies): Express {
       globalPaused: db.isGlobalPaused(),
       workerRunning: worker.isRunning(),
       activeCampaigns: campaigns.filter((c) => c.status === 'running').length,
+      scheduledCampaigns: campaigns.filter((c) => c.status === 'scheduled').length,
       enabledSenders: enabledSenders.length,
       totalSentToday: senders.reduce((sum, s) => sum + s.sentToday, 0),
-      totalDailyCapacity: enabledSenders.reduce((sum, s) => sum + s.dailyLimit, 0),
+      totalDailyCapacity: enabledSenders.reduce(
+        (sum, s) => sum + s.effectiveDailyLimit,
+        0
+      ),
+      passcodeEnabled: db.isPasscodeEnabled(),
       lanUrls: getLanUrls(port),
       port,
     });
+  });
+
+  app.get('/api/system/qr', async (req, res) => {
+    const targetUrl = String(req.query.url ?? '').trim();
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+      res.status(400).json({ error: 'Valid http(s) URL is required.' });
+      return;
+    }
+    try {
+      const svg = await QRCode.toString(targetUrl, {
+        type: 'svg',
+        margin: 1,
+        width: 220,
+      });
+      res.json({ url: targetUrl, svg });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate QR code',
+      });
+    }
   });
 
   app.post('/api/system/pause', (req, res) => {
@@ -114,6 +232,12 @@ export function createApp(deps: AppDependencies): Express {
       smtpUser: body.smtpUser,
       smtpPass: body.smtpPass,
       dailyLimit: Number(body.dailyLimit) || 50,
+      warmupEnabled: Boolean(body.warmupEnabled),
+      warmupBaseLimit: Number(body.warmupBaseLimit) || 10,
+      warmupDailyIncrement: Number(body.warmupDailyIncrement) || 5,
+      imapHost: body.imapHost ?? '',
+      imapPort: Number(body.imapPort) || 993,
+      imapSecure: body.imapSecure !== false,
       minDelaySec: Number(body.minDelaySec) || 15,
       maxDelaySec: Number(body.maxDelaySec) || 45,
       enabled: body.enabled ?? true,
@@ -213,6 +337,15 @@ export function createApp(deps: AppDependencies): Express {
       smtpPass: pass,
       hasPassword: true,
       dailyLimit: 50,
+      effectiveDailyLimit: 50,
+      warmupEnabled: false,
+      warmupStartDate: null,
+      warmupBaseLimit: 10,
+      warmupDailyIncrement: 5,
+      imapHost: b.imapHost || '',
+      imapPort: Number(b.imapPort) || 993,
+      imapSecure: b.imapSecure !== false,
+      lastImapSyncAt: null,
       sentToday: 0,
       sentTodayDate: '',
       minDelaySec: 15,
@@ -226,6 +359,73 @@ export function createApp(deps: AppDependencies): Express {
     };
     const result = await transport.verify(tempSender);
     res.json(result);
+  });
+
+  app.get('/api/senders/:id/dns-check', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const sender = db.getInternalSender(id);
+    if (!sender) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    try {
+      const result = await checkSenderDomainDns(sender.email);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'DNS lookup failed',
+      });
+    }
+  });
+
+  app.post('/api/senders/:id/sync-imap', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const sender = db.getInternalSender(id);
+    if (!sender) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    const result = await syncSenderImapInbox(sender, db);
+    res.json(result);
+  });
+
+  app.post('/api/deliverability/dns-check', async (req, res) => {
+    const email = String(req.body?.email ?? '').trim();
+    if (!email) {
+      res.status(400).json({ error: 'Email or domain is required.' });
+      return;
+    }
+    try {
+      const result = await checkSenderDomainDns(email);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'DNS lookup failed',
+      });
+    }
+  });
+
+  app.post('/api/deliverability/lint', (req, res) => {
+    const { subject, bodyText, bodyHtml, listId, includeUnsubscribe, attachments } =
+      req.body ?? {};
+    const list = listId ? db.getRecipientList(Number(listId)) : null;
+    const warnings = lintCampaignContent({
+      subject: String(subject ?? ''),
+      bodyText: String(bodyText ?? ''),
+      bodyHtml: String(bodyHtml ?? ''),
+      availableColumns: list?.columns ?? [],
+      includeUnsubscribe: Boolean(includeUnsubscribe ?? true),
+      attachments: Array.isArray(attachments) ? (attachments as AttachmentRef[]) : [],
+    });
+    res.json({ warnings });
   });
 
   app.delete('/api/senders/:id', (req, res) => {
@@ -590,6 +790,10 @@ export function createApp(deps: AppDependencies): Express {
         senderIds: Array.isArray(body.senderIds) ? body.senderIds.map(Number) : [],
         attachments,
         includeUnsubscribe: body.includeUnsubscribe ?? true,
+        dedupeDays: Number(body.dedupeDays) || 0,
+        scheduledAt: body.scheduledAt ?? null,
+        sendWindowStart: body.sendWindowStart ?? null,
+        sendWindowEnd: body.sendWindowEnd ?? null,
         startImmediately: body.startImmediately ?? false,
       });
 

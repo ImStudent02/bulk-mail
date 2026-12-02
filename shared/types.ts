@@ -19,6 +19,7 @@ export type BodySourceType = 'editor' | 'html' | 'txt' | 'md' | 'docx';
 
 export type CampaignStatus =
   | 'draft'
+  | 'scheduled'
   | 'running'
   | 'paused'
   | 'completed'
@@ -37,6 +38,9 @@ export interface SenderPresetInfo {
   smtpHost: string;
   smtpPort: number;
   smtpSecure: boolean;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
   defaultDailyLimit: number;
   hint: string;
 }
@@ -53,6 +57,15 @@ export interface SenderDTO {
   smtpUser: string;
   hasPassword: boolean;
   dailyLimit: number;
+  effectiveDailyLimit: number;
+  warmupEnabled: boolean;
+  warmupStartDate: string | null;
+  warmupBaseLimit: number;
+  warmupDailyIncrement: number;
+  imapHost: string;
+  imapPort: number;
+  imapSecure: boolean;
+  lastImapSyncAt: string | null;
   sentToday: number;
   sentTodayDate: string;
   minDelaySec: number;
@@ -76,6 +89,12 @@ export interface SenderUpsertInput {
   smtpUser: string;
   smtpPass?: string;
   dailyLimit: number;
+  warmupEnabled?: boolean;
+  warmupBaseLimit?: number;
+  warmupDailyIncrement?: number;
+  imapHost?: string;
+  imapPort?: number;
+  imapSecure?: boolean;
   minDelaySec: number;
   maxDelaySec: number;
   enabled?: boolean;
@@ -180,6 +199,10 @@ export interface CampaignDTO {
   senderIds: number[];
   attachments: AttachmentRef[];
   includeUnsubscribe: boolean;
+  dedupeDays: number;
+  scheduledAt: string | null;
+  sendWindowStart: string | null;
+  sendWindowEnd: string | null;
   status: CampaignStatus;
   totalJobs: number;
   sentCount: number;
@@ -203,6 +226,10 @@ export interface CampaignCreateInput {
   senderIds: number[];
   attachments?: AttachmentRef[];
   includeUnsubscribe: boolean;
+  dedupeDays?: number;
+  scheduledAt?: string | null;
+  sendWindowStart?: string | null;
+  sendWindowEnd?: string | null;
   startImmediately?: boolean;
 }
 
@@ -218,6 +245,10 @@ export interface CampaignUpdateInput {
   senderIds?: number[];
   attachments?: AttachmentRef[];
   includeUnsubscribe?: boolean;
+  dedupeDays?: number;
+  scheduledAt?: string | null;
+  sendWindowStart?: string | null;
+  sendWindowEnd?: string | null;
   startImmediately?: boolean;
 }
 
@@ -248,9 +279,43 @@ export interface SystemStatusDTO {
   globalPaused: boolean;
   workerRunning: boolean;
   activeCampaigns: number;
+  scheduledCampaigns: number;
   enabledSenders: number;
   totalSentToday: number;
   totalDailyCapacity: number;
+  passcodeEnabled: boolean;
   lanUrls: string[];
   port: number;
+}
+
+export interface DnsCheckResult {
+  domain: string;
+  isFreeWebmail: boolean;
+  mxOk: boolean;
+  mxRecords: string[];
+  spfOk: boolean;
+  spfRecord: string | null;
+  dmarcOk: boolean;
+  dmarcRecord: string | null;
+  summary: string;
+}
+
+export interface ContentLintWarning {
+  severity: 'warning' | 'info';
+  code: string;
+  message: string;
+}
+
+export interface ImapSyncResult {
+  ok: boolean;
+  checkedMessages: number;
+  bouncesAdded: number;
+  unsubscribesAdded: number;
+  details: string[];
+  message: string;
+}
+
+export interface AuthStatusDTO {
+  passcodeEnabled: boolean;
+  authenticated: boolean;
 }

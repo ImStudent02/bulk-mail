@@ -3,10 +3,14 @@ import type {
   AIConfigUpdateInput,
   AIMode,
   AttachmentRef,
+  AuthStatusDTO,
   CampaignCreateInput,
   CampaignDTO,
   CampaignJobDTO,
   CampaignUpdateInput,
+  ContentLintWarning,
+  DnsCheckResult,
+  ImapSyncResult,
   ParsedEmailBody,
   ParsedListPreview,
   RecipientListSummary,
@@ -19,6 +23,13 @@ import type {
   TemplateDTO,
 } from '../../shared/types';
 
+export class UnauthorizedError extends Error {
+  constructor(message = 'Passcode required') {
+    super(message);
+    this.name = 'UnauthorizedError';
+  }
+}
+
 async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
   const isFormData = options?.body instanceof FormData;
   const headers: Record<string, string> = isFormData
@@ -26,6 +37,7 @@ async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
     : { 'Content-Type': 'application/json' };
 
   const res = await fetch(url, {
+    credentials: 'include',
     ...options,
     headers: {
       ...headers,
@@ -34,6 +46,9 @@ async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
   });
 
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    throw new UnauthorizedError(data.error || 'Passcode required');
+  }
   if (!res.ok) {
     throw new Error(data.error || data.message || `Request failed (${res.status})`);
   }
@@ -50,7 +65,26 @@ export interface PreviewOutputItem {
 }
 
 export const api = {
+  // Auth
+  getAuthStatus: () => apiFetch<AuthStatusDTO>('/api/auth/status'),
+  loginPasscode: (passcode: string) =>
+    apiFetch<{ ok: boolean; authenticated: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ passcode }),
+    }),
+  logoutPasscode: () =>
+    apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  setPasscode: (passcode: string | null) =>
+    apiFetch<{ passcodeEnabled: boolean }>('/api/auth/passcode', {
+      method: 'PUT',
+      body: JSON.stringify({ passcode }),
+    }),
+
   getSystemStatus: () => apiFetch<SystemStatusDTO>('/api/system/status'),
+  getQrSvg: (url: string) =>
+    apiFetch<{ url: string; svg: string }>(
+      `/api/system/qr?url=${encodeURIComponent(url)}`
+    ),
   setGlobalPause: (paused: boolean) =>
     apiFetch<{ globalPaused: boolean }>('/api/system/pause', {
       method: 'POST',
@@ -90,6 +124,22 @@ export const api = {
     }),
   deleteSender: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/senders/${id}`, { method: 'DELETE' }),
+  checkSenderDns: (id: number) =>
+    apiFetch<DnsCheckResult>(`/api/senders/${id}/dns-check`),
+  syncSenderImap: (id: number) =>
+    apiFetch<ImapSyncResult>(`/api/senders/${id}/sync-imap`, { method: 'POST' }),
+  lintContent: (input: {
+    subject: string;
+    bodyText: string;
+    bodyHtml: string;
+    listId?: number;
+    includeUnsubscribe: boolean;
+    attachments?: AttachmentRef[];
+  }) =>
+    apiFetch<{ warnings: ContentLintWarning[] }>('/api/deliverability/lint', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
 
   // Lists
   listRecipientLists: () => apiFetch<RecipientListSummary[]>('/api/lists'),

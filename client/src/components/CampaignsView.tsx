@@ -160,6 +160,8 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     switch (status) {
       case 'running':
         return 'bg-indigo-100 text-indigo-700 border-indigo-200';
+      case 'scheduled':
+        return 'bg-purple-100 text-purple-700 border-purple-200';
       case 'completed':
         return 'bg-emerald-100 text-emerald-700 border-emerald-200';
       case 'paused':
@@ -267,17 +269,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
               100,
               Math.round((doneCount / Math.max(1, c.totalJobs)) * 100)
             );
-            const describeFromSenders = (senderIds: number[]) => {
-    if (senderIds.length === 0) {
-      return `All active senders (${senders.filter((s) => s.enabled).length})`;
-    }
-    const matched = senderIds
-      .map((id) => senders.find((s) => s.id === id)?.email ?? `Sender #${id}`);
-    if (matched.length === 1) return matched[0];
-    return `${matched.length} senders (${matched.slice(0, 2).join(', ')}${matched.length > 2 ? '…' : ''})`;
-  };
-
-  return (
+            return (
               <div
                 key={c.id}
                 className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5"
@@ -306,17 +298,37 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                       <strong>To:</strong> {c.listName} · <strong>Subject:</strong>{' '}
                       {c.subjectTemplate}
                     </p>
+                    {(c.scheduledAt || (c.sendWindowStart && c.sendWindowEnd) || c.dedupeDays > 0) && (
+                      <p className="mt-1 flex flex-wrap gap-2 text-[11px] text-slate-500">
+                        {c.scheduledAt && c.status === 'scheduled' && (
+                          <span className="rounded bg-purple-50 px-1.5 py-0.5 font-medium text-purple-800">
+                            Starts: {new Date(c.scheduledAt).toLocaleString()}
+                          </span>
+                        )}
+                        {c.sendWindowStart && c.sendWindowEnd && (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                            Window: {c.sendWindowStart}–{c.sendWindowEnd}
+                          </span>
+                        )}
+                        {c.dedupeDays > 0 && (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5">
+                            Cooldown: {c.dedupeDays}d
+                          </span>
+                        )}
+                      </p>
+                    )}
                   </div>
 
                   {/* Action Buttons */}
                   <div className="flex flex-wrap items-center gap-2">
-                    {c.status === 'draft' && (
+                    {(c.status === 'draft' || c.status === 'scheduled') && (
                       <button
                         type="button"
                         onClick={() => handleAction('start', c)}
                         className="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
                       >
-                        <Play className="h-3.5 w-3.5" /> Start
+                        <Play className="h-3.5 w-3.5" />{' '}
+                        {c.status === 'scheduled' ? 'Start Now' : 'Start'}
                       </button>
                     )}
                     {c.status === 'running' && (
@@ -355,7 +367,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         <RotateCcw className="h-3.5 w-3.5" /> Retry Failed ({c.failedCount})
                       </button>
                     )}
-                    {(c.status === 'draft' || c.status === 'paused') && (
+                    {(c.status === 'draft' || c.status === 'paused' || c.status === 'scheduled') && (
                       <button
                         type="button"
                         onClick={() => onEditCampaign(c)}

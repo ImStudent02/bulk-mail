@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -44,6 +45,27 @@ export function getTodayDateString(): string {
   return `${y}-${m}-${d}`;
 }
 
+export function computeEffectiveDailyLimit(params: {
+  dailyLimit: number;
+  warmupEnabled: boolean;
+  warmupStartDate: string | null;
+  warmupBaseLimit: number;
+  warmupDailyIncrement: number;
+  today?: string;
+}): number {
+  const cap = Math.max(1, params.dailyLimit);
+  if (!params.warmupEnabled || !params.warmupStartDate) return cap;
+  const todayStr = params.today || getTodayDateString();
+  const startMs = Date.parse(`${params.warmupStartDate}T00:00:00Z`);
+  const todayMs = Date.parse(`${todayStr}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(todayMs)) return cap;
+  const daysElapsed = Math.max(0, Math.floor((todayMs - startMs) / 86_400_000));
+  const ramped =
+    Math.max(1, params.warmupBaseLimit) +
+    daysElapsed * Math.max(1, params.warmupDailyIncrement);
+  return Math.min(cap, ramped);
+}
+
 export class AppDatabase {
   public readonly db: DatabaseSync;
 
@@ -72,6 +94,14 @@ export class AppDatabase {
         smtp_user TEXT NOT NULL,
         smtp_pass TEXT NOT NULL,
         daily_limit INTEGER NOT NULL DEFAULT 50,
+        warmup_enabled INTEGER NOT NULL DEFAULT 0,
+        warmup_start_date TEXT,
+        warmup_base_limit INTEGER NOT NULL DEFAULT 10,
+        warmup_daily_increment INTEGER NOT NULL DEFAULT 5,
+        imap_host TEXT NOT NULL DEFAULT '',
+        imap_port INTEGER NOT NULL DEFAULT 993,
+        imap_secure INTEGER NOT NULL DEFAULT 1,
+        last_imap_sync_at TEXT,
         sent_today INTEGER NOT NULL DEFAULT 0,
         sent_today_date TEXT NOT NULL,
         min_delay_sec INTEGER NOT NULL DEFAULT 15,
@@ -155,6 +185,10 @@ export class AppDatabase {
         sender_ids_json TEXT NOT NULL DEFAULT '[]',
         attachments_json TEXT NOT NULL DEFAULT '[]',
         include_unsubscribe INTEGER NOT NULL DEFAULT 1,
+        dedupe_days INTEGER NOT NULL DEFAULT 0,
+        scheduled_at TEXT,
+        send_window_start TEXT,
+        send_window_end TEXT,
         status TEXT NOT NULL DEFAULT 'draft',
         total_jobs INTEGER NOT NULL DEFAULT 0,
         sent_count INTEGER NOT NULL DEFAULT 0,
@@ -206,14 +240,23 @@ export class AppDatabase {
     }
 
     // Safe schema migration for existing SQLite databases
-    const campaignCols = this.db
-      .prepare('PRAGMA table_info(campaigns)')
-      .all() as Array<{ name: string }>;
-    if (!campaignCols.some((c) => c.name === 'attachments_json')) {
-      this.db.exec(
-        "ALTER TABLE campaigns ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
-      );
-    }
+    this.ensureColumns('senders', [
+      ['warmup_enabled', 'INTEGER NOT NULL DEFAULT 0'],
+      ['warmup_start_date', 'TEXT'],
+      ['warmup_base_limit', 'INTEGER NOT NULL DEFAULT 10'],
+      ['warmup_daily_increment', 'INTEGER NOT NULL DEFAULT 5'],
+      ['imap_host', "TEXT NOT NULL DEFAULT ''"],
+      ['imap_port', 'INTEGER NOT NULL DEFAULT 993'],
+      ['imap_secure', 'INTEGER NOT NULL DEFAULT 1'],
+      ['last_imap_sync_at', 'TEXT'],
+    ]);
+    this.ensureColumns('campaigns', [
+      ['attachments_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['dedupe_days', 'INTEGER NOT NULL DEFAULT 0'],
+      ['scheduled_at', 'TEXT'],
+      ['send_window_start', 'TEXT'],
+      ['send_window_end', 'TEXT'],
+    ]);
 
     // Recover any interrupted jobs or senders after an unexpected restart
     this.db
@@ -224,11 +267,72 @@ export class AppDatabase {
       .run();
   }
 
+  private ensureColumns(table: string, cols: Array<[string, string]>): void {
+    const existing = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>;
+    const existingSet = new Set(existing.map((c) => c.name));
+    for (const [name, ddl] of cols) {
+      if (!existingSet.has(name)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl}`);
+      }
+    }
+  }
+
   public close(): void {
     this.db.close();
   }
 
-  // -------------------- Global Settings --------------------
+  // -------------------- Global Settings & Passcode --------------------
+
+  public getSetting(key: string): string | null {
+    const row = this.db
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(key) as { value: string } | undefined;
+    return row ? row.value : null;
+  }
+
+  public setSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+      .run(key, value);
+  }
+
+  public getOrCreateSessionSecret(): string {
+    const existing = this.getSetting('session_secret');
+    if (existing) return existing;
+    const generated = crypto.randomBytes(32).toString('hex');
+    this.setSetting('session_secret', generated);
+    return generated;
+  }
+
+  public isPasscodeEnabled(): boolean {
+    return Boolean(this.getSetting('passcode_hash'));
+  }
+
+  public setPasscode(passcode: string | null): void {
+    const clean = (passcode ?? '').trim();
+    if (!clean) {
+      this.db.prepare("DELETE FROM app_settings WHERE key = 'passcode_hash'").run();
+      return;
+    }
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(clean, salt, 64).toString('hex');
+    this.setSetting('passcode_hash', `${salt}:${derived}`);
+  }
+
+  public verifyPasscode(candidate: string): boolean {
+    const stored = this.getSetting('passcode_hash');
+    if (!stored) return true;
+    const [salt, hashHex] = stored.split(':');
+    if (!salt || !hashHex) return false;
+    const candidateBuf = crypto.scryptSync(candidate.trim(), salt, 64);
+    const storedBuf = Buffer.from(hashHex, 'hex');
+    if (candidateBuf.length !== storedBuf.length) return false;
+    return crypto.timingSafeEqual(candidateBuf, storedBuf);
+  }
 
   public isGlobalPaused(): boolean {
     const row = this.db
@@ -261,6 +365,19 @@ export class AppDatabase {
   }
 
   private mapSenderRow(row: Record<string, unknown>): InternalSenderRecord {
+    const dailyLimit = Number(row.daily_limit);
+    const warmupEnabled = Boolean(row.warmup_enabled);
+    const warmupStartDate = row.warmup_start_date ? String(row.warmup_start_date) : null;
+    const warmupBaseLimit = Number(row.warmup_base_limit ?? 10);
+    const warmupDailyIncrement = Number(row.warmup_daily_increment ?? 5);
+    const effectiveDailyLimit = computeEffectiveDailyLimit({
+      dailyLimit,
+      warmupEnabled,
+      warmupStartDate,
+      warmupBaseLimit,
+      warmupDailyIncrement,
+    });
+
     return {
       id: Number(row.id),
       name: String(row.name),
@@ -273,7 +390,16 @@ export class AppDatabase {
       smtpUser: String(row.smtp_user),
       smtpPass: String(row.smtp_pass ?? ''),
       hasPassword: Boolean(row.smtp_pass),
-      dailyLimit: Number(row.daily_limit),
+      dailyLimit,
+      effectiveDailyLimit,
+      warmupEnabled,
+      warmupStartDate,
+      warmupBaseLimit,
+      warmupDailyIncrement,
+      imapHost: String(row.imap_host ?? ''),
+      imapPort: Number(row.imap_port ?? 993),
+      imapSecure: row.imap_secure === undefined ? true : Boolean(row.imap_secure),
+      lastImapSyncAt: row.last_imap_sync_at ? String(row.last_imap_sync_at) : null,
       sentToday: Number(row.sent_today),
       sentTodayDate: String(row.sent_today_date),
       minDelaySec: Number(row.min_delay_sec),
@@ -321,13 +447,15 @@ export class AppDatabase {
     const today = getTodayDateString();
     const minDelay = Math.max(1, Math.min(3600, Math.round(input.minDelaySec || 15)));
     const maxDelay = Math.max(minDelay, Math.min(3600, Math.round(input.maxDelaySec || 45)));
+    const warmupEnabled = Boolean(input.warmupEnabled);
     const res = this.db
       .prepare(
         `INSERT INTO senders (
           name, email, reply_to, provider_preset, smtp_host, smtp_port, smtp_secure,
-          smtp_user, smtp_pass, daily_limit, sent_today, sent_today_date,
-          min_delay_sec, max_delay_sec, enabled, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'idle', ?)`
+          smtp_user, smtp_pass, daily_limit, warmup_enabled, warmup_start_date,
+          warmup_base_limit, warmup_daily_increment, imap_host, imap_port, imap_secure,
+          sent_today, sent_today_date, min_delay_sec, max_delay_sec, enabled, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'idle', ?)`
       )
       .run(
         input.name.trim(),
@@ -340,6 +468,13 @@ export class AppDatabase {
         input.smtpUser.trim(),
         input.smtpPass ?? '',
         Math.max(1, Math.round(input.dailyLimit || 50)),
+        warmupEnabled ? 1 : 0,
+        warmupEnabled ? today : null,
+        Math.max(1, Math.round(input.warmupBaseLimit || 10)),
+        Math.max(1, Math.round(input.warmupDailyIncrement || 5)),
+        (input.imapHost ?? '').trim(),
+        Number(input.imapPort) || 993,
+        input.imapSecure === false ? 0 : 1,
         today,
         minDelay,
         maxDelay,
@@ -374,12 +509,21 @@ export class AppDatabase {
         ? 'idle'
         : existing.status;
 
+    const warmupEnabled =
+      input.warmupEnabled !== undefined ? input.warmupEnabled : existing.warmupEnabled;
+    const warmupStartDate = warmupEnabled
+      ? existing.warmupStartDate ?? getTodayDateString()
+      : null;
+
     this.db
       .prepare(
         `UPDATE senders SET
           name = ?, email = ?, reply_to = ?, provider_preset = ?,
           smtp_host = ?, smtp_port = ?, smtp_secure = ?, smtp_user = ?, smtp_pass = ?,
-          daily_limit = ?, min_delay_sec = ?, max_delay_sec = ?,
+          daily_limit = ?, warmup_enabled = ?, warmup_start_date = ?,
+          warmup_base_limit = ?, warmup_daily_increment = ?,
+          imap_host = ?, imap_port = ?, imap_secure = ?,
+          min_delay_sec = ?, max_delay_sec = ?,
           enabled = ?, status = ?
         WHERE id = ?`
       )
@@ -394,6 +538,13 @@ export class AppDatabase {
         (input.smtpUser ?? existing.smtpUser).trim(),
         nextPass,
         Math.max(1, Math.round(input.dailyLimit ?? existing.dailyLimit)),
+        warmupEnabled ? 1 : 0,
+        warmupStartDate,
+        Math.max(1, Math.round(input.warmupBaseLimit ?? existing.warmupBaseLimit)),
+        Math.max(1, Math.round(input.warmupDailyIncrement ?? existing.warmupDailyIncrement)),
+        (input.imapHost ?? existing.imapHost).trim(),
+        Number(input.imapPort ?? existing.imapPort),
+        (input.imapSecure ?? existing.imapSecure) ? 1 : 0,
         minDelay,
         maxDelay,
         enabled ? 1 : 0,
@@ -405,11 +556,17 @@ export class AppDatabase {
     return updated ? this.toPublicSender(updated) : null;
   }
 
+  public recordImapSync(id: number): void {
+    this.db
+      .prepare('UPDATE senders SET last_imap_sync_at = ? WHERE id = ?')
+      .run(new Date().toISOString(), id);
+  }
+
   public setSenderEnabled(id: number, enabled: boolean): SenderDTO | null {
     const existing = this.getInternalSender(id);
     if (!existing) return null;
     const nextStatus: SenderStatus = enabled
-      ? existing.sentToday >= existing.dailyLimit
+      ? existing.sentToday >= existing.effectiveDailyLimit
         ? 'limit_reached'
         : 'idle'
       : 'paused';
@@ -449,7 +606,7 @@ export class AppDatabase {
     const nextStatus: SenderStatus =
       !sender.enabled
         ? 'paused'
-        : nextSent >= sender.dailyLimit
+        : nextSent >= sender.effectiveDailyLimit
           ? 'limit_reached'
           : 'idle';
 
@@ -767,6 +924,10 @@ export class AppDatabase {
       senderIds: JSON.parse(String(row.sender_ids_json || '[]')),
       attachments: JSON.parse(String(row.attachments_json || '[]')) as AttachmentRef[],
       includeUnsubscribe: Boolean(row.include_unsubscribe),
+      dedupeDays: Number(row.dedupe_days ?? 0),
+      scheduledAt: row.scheduled_at ? String(row.scheduled_at) : null,
+      sendWindowStart: row.send_window_start ? String(row.send_window_start) : null,
+      sendWindowEnd: row.send_window_end ? String(row.send_window_end) : null,
       status: row.status as CampaignStatus,
       totalJobs: total,
       sentCount: sent,
@@ -869,7 +1030,19 @@ export class AppDatabase {
     }
 
     const now = new Date().toISOString();
-    const initialStatus: CampaignStatus = input.startImmediately ? 'running' : 'draft';
+    const scheduledIso =
+      input.scheduledAt && input.scheduledAt.trim() !== ''
+        ? new Date(input.scheduledAt).toISOString()
+        : null;
+    const isFutureSchedule =
+      Boolean(input.startImmediately) &&
+      scheduledIso !== null &&
+      Date.parse(scheduledIso) > Date.now();
+    const initialStatus: CampaignStatus = isFutureSchedule
+      ? 'scheduled'
+      : input.startImmediately
+        ? 'running'
+        : 'draft';
 
     this.db.exec('BEGIN');
     try {
@@ -878,9 +1051,10 @@ export class AppDatabase {
           `INSERT INTO campaigns (
             name, list_id, subject_template, body_html_template, body_text_template,
             body_source_type, ai_mode, protected_tokens_json, sender_ids_json, attachments_json,
-            include_unsubscribe, status, total_jobs, sent_count, failed_count, skipped_count,
+            include_unsubscribe, dedupe_days, scheduled_at, send_window_start, send_window_end,
+            status, total_jobs, sent_count, failed_count, skipped_count,
             created_at, started_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
         )
         .run(
           input.name.trim(),
@@ -894,9 +1068,13 @@ export class AppDatabase {
           JSON.stringify(input.senderIds ?? []),
           JSON.stringify(input.attachments ?? []),
           input.includeUnsubscribe ? 1 : 0,
+          Math.max(0, Math.round(input.dedupeDays ?? 0)),
+          scheduledIso,
+          input.sendWindowStart?.trim() || null,
+          input.sendWindowEnd?.trim() || null,
           initialStatus,
           now,
-          input.startImmediately ? now : null
+          initialStatus === 'running' ? now : null
         );
 
       const campaignId = Number(res.lastInsertRowid);
@@ -930,8 +1108,22 @@ export class AppDatabase {
     }
 
     const now = new Date().toISOString();
+    const nextScheduledAt =
+      input.scheduledAt !== undefined
+        ? input.scheduledAt && input.scheduledAt.trim() !== ''
+          ? new Date(input.scheduledAt).toISOString()
+          : null
+        : existing.scheduledAt;
+
+    const isFutureSchedule =
+      Boolean(input.startImmediately) &&
+      nextScheduledAt !== null &&
+      Date.parse(nextScheduledAt) > Date.now();
+
     const nextStatus: CampaignStatus = input.startImmediately
-      ? 'running'
+      ? isFutureSchedule
+        ? 'scheduled'
+        : 'running'
       : existing.status;
     const nextStartedAt =
       nextStatus === 'running' && !existing.startedAt ? now : existing.startedAt;
@@ -944,7 +1136,9 @@ export class AppDatabase {
             name = ?, list_id = ?, subject_template = ?, body_html_template = ?,
             body_text_template = ?, body_source_type = ?, ai_mode = ?,
             protected_tokens_json = ?, sender_ids_json = ?, attachments_json = ?,
-            include_unsubscribe = ?, status = ?, started_at = ?, completed_at = NULL
+            include_unsubscribe = ?, dedupe_days = ?, scheduled_at = ?,
+            send_window_start = ?, send_window_end = ?,
+            status = ?, started_at = ?, completed_at = NULL
            WHERE id = ?`
         )
         .run(
@@ -959,12 +1153,23 @@ export class AppDatabase {
           JSON.stringify(input.senderIds ?? existing.senderIds),
           JSON.stringify(input.attachments ?? existing.attachments),
           (input.includeUnsubscribe ?? existing.includeUnsubscribe) ? 1 : 0,
+          Math.max(0, Math.round(input.dedupeDays ?? existing.dedupeDays)),
+          nextScheduledAt,
+          input.sendWindowStart !== undefined
+            ? input.sendWindowStart?.trim() || null
+            : existing.sendWindowStart,
+          input.sendWindowEnd !== undefined
+            ? input.sendWindowEnd?.trim() || null
+            : existing.sendWindowEnd,
           nextStatus,
           nextStartedAt,
           id
         );
 
-      if (existing.status === 'draft' && nextListId !== existing.listId) {
+      if (
+        (existing.status === 'draft' || existing.status === 'scheduled') &&
+        nextListId !== existing.listId
+      ) {
         this.db.prepare('DELETE FROM campaign_jobs WHERE campaign_id = ?').run(id);
         this.populateJobsForCampaign(id, nextListId, now);
       }
@@ -1031,6 +1236,34 @@ export class AppDatabase {
       }
     }
     return set;
+  }
+
+  public promoteDueScheduledCampaigns(nowIso = new Date().toISOString()): number {
+    const res = this.db
+      .prepare(
+        `UPDATE campaigns
+         SET status = 'running', started_at = COALESCE(started_at, ?)
+         WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?`
+      )
+      .run(nowIso, nowIso);
+    return Number(res.changes ?? 0);
+  }
+
+  public wasRecipientEmailedRecently(
+    email: string,
+    dedupeDays: number,
+    excludeCampaignId: number
+  ): boolean {
+    if (dedupeDays <= 0) return false;
+    const cutoff = new Date(Date.now() - dedupeDays * 86_400_000).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT id FROM campaign_jobs
+         WHERE recipient_email = ? AND status = 'sent' AND sent_at >= ? AND campaign_id != ?
+         LIMIT 1`
+      )
+      .get(email.trim().toLowerCase(), cutoff, excludeCampaignId);
+    return Boolean(row);
   }
 
   public getRunningCampaigns(): CampaignDTO[] {

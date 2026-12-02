@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -12,12 +15,14 @@ import {
   Plus,
   Save,
   Send,
+  ShieldCheck,
   SlidersHorizontal,
   Upload,
   Users,
   Wand2,
   X,
 } from 'lucide-react';
+import { lintCampaignContent } from '../../../shared/contentLint';
 import type {
   AIConfigDTO,
   AIMode,
@@ -105,6 +110,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [aiMode, setAiMode] = useState<AIMode>(aiConfig?.mode ?? 'none');
   const [protectedTokensRaw, setProtectedTokensRaw] = useState('');
   const [includeUnsubscribe, setIncludeUnsubscribe] = useState(true);
+  const [dedupeDays, setDedupeDays] = useState(0);
+  const [scheduledAtInput, setScheduledAtInput] = useState('');
+  const [sendWindowStart, setSendWindowStart] = useState('');
+  const [sendWindowEnd, setSendWindowEnd] = useState('');
 
   // Preview & Test Send
   const [previews, setPreviews] = useState<PreviewOutputItem[]>([]);
@@ -142,6 +151,22 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setAiMode(c.aiMode);
     setProtectedTokensRaw((c.protectedTokens ?? []).join(', '));
     setIncludeUnsubscribe(c.includeUnsubscribe);
+    setDedupeDays(c.dedupeDays ?? 0);
+    setSendWindowStart(c.sendWindowStart ?? '');
+    setSendWindowEnd(c.sendWindowEnd ?? '');
+    if (c.scheduledAt) {
+      const d = new Date(c.scheduledAt);
+      if (!Number.isNaN(d.getTime())) {
+        const pad = (n: number) => String(n).padStart(2, '0');
+        setScheduledAtInput(
+          `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+        );
+      } else {
+        setScheduledAtInput('');
+      }
+    } else {
+      setScheduledAtInput('');
+    }
     setPreviews([]);
 
     if (c.senderIds.length === 0) {
@@ -170,6 +195,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setEditTab('text');
     setAttachments([]);
     setProtectedTokensRaw('');
+    setDedupeDays(0);
+    setScheduledAtInput('');
+    setSendWindowStart('');
+    setSendWindowEnd('');
     setPreviews([]);
   };
 
@@ -208,6 +237,25 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         .filter(Boolean),
     [protectedTokensRaw]
   );
+
+  const lintWarnings = useMemo(
+    () =>
+      lintCampaignContent({
+        subject,
+        bodyText,
+        bodyHtml,
+        availableColumns: activeList?.columns ?? [],
+        includeUnsubscribe,
+        attachments,
+      }),
+    [subject, bodyText, bodyHtml, activeList, includeUnsubscribe, attachments]
+  );
+
+  const isFutureSchedule = useMemo(() => {
+    if (!scheduledAtInput) return false;
+    const ms = Date.parse(scheduledAtInput);
+    return Number.isFinite(ms) && ms > Date.now();
+  }, [scheduledAtInput]);
 
   const resolvedSenderIds = useMemo(() => {
     if (fromMode === 'single') {
@@ -438,6 +486,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       const htmlPayload =
         editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml;
 
+      const scheduledIso = scheduledAtInput
+        ? new Date(scheduledAtInput).toISOString()
+        : null;
+
       if (editingCampaign) {
         await api.updateCampaign(editingCampaign.id, {
           name,
@@ -451,12 +503,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           senderIds: resolvedSenderIds,
           attachments,
           includeUnsubscribe,
+          dedupeDays,
+          scheduledAt: scheduledIso,
+          sendWindowStart: sendWindowStart || null,
+          sendWindowEnd: sendWindowEnd || null,
           startImmediately,
         });
         await onRefresh();
         onToast(
           startImmediately
-            ? `Updated and resumed "${name}"!`
+            ? isFutureSchedule
+              ? `Updated and scheduled "${name}"!`
+              : `Updated and resumed "${name}"!`
             : `Saved changes to "${name}".`
         );
       } else {
@@ -472,12 +530,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           senderIds: resolvedSenderIds,
           attachments,
           includeUnsubscribe,
+          dedupeDays,
+          scheduledAt: scheduledIso,
+          sendWindowStart: sendWindowStart || null,
+          sendWindowEnd: sendWindowEnd || null,
           startImmediately,
         });
         await onRefresh();
         onToast(
           startImmediately
-            ? `Campaign "${name}" started!`
+            ? isFutureSchedule
+              ? `Campaign "${name}" scheduled!`
+              : `Campaign "${name}" started!`
             : `Campaign "${name}" saved as draft.`
         );
       }
@@ -1081,32 +1145,120 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         </div>
 
         {showOptions && (
-          <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-2">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700">
-                Protected Words / Promo Codes (never changed by AI)
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. SAVE25, Jan 31, MyBrand"
-                value={protectedTokensRaw}
-                onChange={(e) => setProtectedTokensRaw(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
-              />
-            </div>
-            <div className="flex items-end pb-1">
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+          <div className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Protected Words / Promo Codes (never changed by AI)
+                </label>
                 <input
-                  type="checkbox"
-                  checked={includeUnsubscribe}
-                  onChange={(e) => setIncludeUnsubscribe(e.target.checked)}
-                  className="h-4 w-4 rounded text-indigo-600"
+                  type="text"
+                  placeholder="e.g. SAVE25, Jan 31, MyBrand"
+                  value={protectedTokensRaw}
+                  onChange={(e) => setProtectedTokensRaw(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:border-indigo-500 focus:outline-none"
                 />
-                Include Unsubscribe / Opt-out line at bottom (helps avoid spam)
-              </label>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700">
+                  Duplicate Cooldown Protection
+                </label>
+                <select
+                  value={dedupeDays}
+                  onChange={(e) => setDedupeDays(Number(e.target.value))}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-medium focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value={0}>Off (send to everyone in list)</option>
+                  <option value={1}>Skip if emailed in last 1 day</option>
+                  <option value={3}>Skip if emailed in last 3 days</option>
+                  <option value={7}>Skip if emailed in last 7 days</option>
+                  <option value={14}>Skip if emailed in last 14 days</option>
+                  <option value={30}>Skip if emailed in last 30 days</option>
+                </select>
+              </div>
             </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="flex items-center gap-1 text-xs font-semibold text-slate-700">
+                  <Calendar className="h-3.5 w-3.5 text-indigo-600" />
+                  Schedule Start (Optional)
+                </label>
+                <input
+                  type="datetime-local"
+                  value={scheduledAtInput}
+                  onChange={(e) => setScheduledAtInput(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1 text-xs font-semibold text-slate-700">
+                  <Clock className="h-3.5 w-3.5 text-indigo-600" />
+                  Send Window Start (Local)
+                </label>
+                <input
+                  type="time"
+                  value={sendWindowStart}
+                  onChange={(e) => setSendWindowStart(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="flex items-center gap-1 text-xs font-semibold text-slate-700">
+                  <Clock className="h-3.5 w-3.5 text-indigo-600" />
+                  Send Window End (Local)
+                </label>
+                <input
+                  type="time"
+                  value={sendWindowEnd}
+                  onChange={(e) => setSendWindowEnd(e.target.value)}
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2 pt-1 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={includeUnsubscribe}
+                onChange={(e) => setIncludeUnsubscribe(e.target.checked)}
+                className="h-4 w-4 rounded text-indigo-600"
+              />
+              Include Unsubscribe / Opt-out line at bottom (helps avoid spam)
+            </label>
           </div>
         )}
+
+        {/* Live Pre-Send Content & Spam Check */}
+        <div
+          className={`mt-4 rounded-xl border px-3.5 py-2.5 text-xs ${
+            lintWarnings.length === 0
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-900'
+              : 'border-amber-200 bg-amber-50/80 text-amber-950'
+          }`}
+        >
+          {lintWarnings.length === 0 ? (
+            <div className="flex items-center gap-2 font-semibold">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+              <span>Pre-send check passed — variables & deliverability basics look clean.</span>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex items-center gap-1.5 font-bold">
+                <ShieldCheck className="h-4 w-4 shrink-0 text-amber-600" />
+                Pre-Send Deliverability Hints ({lintWarnings.length})
+              </div>
+              <ul className="list-disc space-y-0.5 pl-5 text-[11px]">
+                {lintWarnings.map((w) => (
+                  <li key={w.code}>{w.message}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
 
         {previews.length > 0 && (
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1186,11 +1338,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
               <Play className="h-4 w-4" />
               {submitting
                 ? 'Saving...'
-                : editingCampaign
-                  ? isPausedEdit
-                    ? 'Save & Resume'
-                    : 'Save & Launch'
-                  : 'Send Campaign Now'}
+                : isFutureSchedule
+                  ? 'Schedule Campaign'
+                  : editingCampaign
+                    ? isPausedEdit
+                      ? 'Save & Resume'
+                      : 'Save & Launch'
+                    : 'Send Campaign Now'}
             </button>
           </div>
         </div>

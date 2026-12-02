@@ -1,16 +1,19 @@
 import React, { useMemo, useState } from 'react';
 import {
   Edit3,
+  Inbox,
   Mail,
   Pause,
   Play,
   Plus,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Wifi,
 } from 'lucide-react';
 import type {
+  DnsCheckResult,
   SenderDTO,
   SenderPresetInfo,
   SystemStatusDTO,
@@ -36,6 +39,9 @@ export const SendersView: React.FC<SendersViewProps> = ({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSender, setEditingSender] = useState<SenderDTO | null>(null);
   const [testingId, setTestingId] = useState<number | null>(null);
+  const [dnsCheckingId, setDnsCheckingId] = useState<number | null>(null);
+  const [dnsResults, setDnsResults] = useState<Record<number, DnsCheckResult>>({});
+  const [syncingImapId, setSyncingImapId] = useState<number | null>(null);
 
   const presetLabels = useMemo(() => {
     const map = new Map<string, string>();
@@ -106,6 +112,31 @@ export const SendersView: React.FC<SendersViewProps> = ({
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Delete failed', 'error');
+    }
+  };
+
+  const handleDnsCheck = async (s: SenderDTO) => {
+    setDnsCheckingId(s.id);
+    try {
+      const res = await api.checkSenderDns(s.id);
+      setDnsResults((prev) => ({ ...prev, [s.id]: res }));
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'DNS check failed', 'error');
+    } finally {
+      setDnsCheckingId(null);
+    }
+  };
+
+  const handleSyncImap = async (s: SenderDTO) => {
+    setSyncingImapId(s.id);
+    try {
+      const res = await api.syncSenderImap(s.id);
+      onToast(res.message, res.ok ? 'success' : 'error');
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'IMAP sync failed', 'error');
+    } finally {
+      setSyncingImapId(null);
     }
   };
 
@@ -199,8 +230,10 @@ export const SendersView: React.FC<SendersViewProps> = ({
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {senders.map((s) => {
-            const pct = Math.min(100, Math.round((s.sentToday / Math.max(1, s.dailyLimit)) * 100));
+            const cap = Math.max(1, s.effectiveDailyLimit || s.dailyLimit);
+            const pct = Math.min(100, Math.round((s.sentToday / cap) * 100));
             const badge = friendlyStatus(s.status);
+            const dns = dnsResults[s.id];
             return (
               <div
                 key={s.id}
@@ -241,9 +274,16 @@ export const SendersView: React.FC<SendersViewProps> = ({
 
                   <div className="mt-4">
                     <div className="flex items-center justify-between text-xs font-medium text-slate-600">
-                      <span>Today&apos;s sends</span>
                       <span>
-                        {s.sentToday} / {s.dailyLimit}
+                        Today&apos;s sends
+                        {s.warmupEnabled && (
+                          <span className="ml-1.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                            Warmup ({cap}/day → {s.dailyLimit})
+                          </span>
+                        )}
+                      </span>
+                      <span>
+                        {s.sentToday} / {cap}
                       </span>
                     </div>
                     <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
@@ -259,6 +299,35 @@ export const SendersView: React.FC<SendersViewProps> = ({
                       />
                     </div>
                   </div>
+
+                  {dns && (
+                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            dns.mxOk ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          MX {dns.mxOk ? '✓' : '✕'}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            dns.spfOk ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          SPF {dns.spfOk ? '✓' : 'Missing'}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            dns.dmarcOk ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          DMARC {dns.dmarcOk ? '✓' : 'Missing'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-600">{dns.summary}</p>
+                    </div>
+                  )}
 
                   {s.lastError && (
                     <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
@@ -277,6 +346,26 @@ export const SendersView: React.FC<SendersViewProps> = ({
                     <Wifi className="h-3.5 w-3.5" />
                     {testingId === s.id ? 'Testing...' : 'Test'}
                   </button>
+                  <button
+                    type="button"
+                    disabled={dnsCheckingId === s.id}
+                    onClick={() => void handleDnsCheck(s)}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-indigo-600" />
+                    {dnsCheckingId === s.id ? 'Checking...' : 'Check DNS'}
+                  </button>
+                  {s.imapHost && (
+                    <button
+                      type="button"
+                      disabled={syncingImapId === s.id}
+                      onClick={() => void handleSyncImap(s)}
+                      className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                    >
+                      <Inbox className="h-3.5 w-3.5 text-indigo-600" />
+                      {syncingImapId === s.id ? 'Syncing...' : 'Sync Bounces'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openEdit(s)}

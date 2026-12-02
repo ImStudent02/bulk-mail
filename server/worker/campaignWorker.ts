@@ -16,6 +16,34 @@ function isPermanentRecipientError(message: string): boolean {
   );
 }
 
+function parseMinutes(hhmm: string | null): number | null {
+  if (!hhmm) return null;
+  const m = hhmm.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+  return h * 60 + min;
+}
+
+export function isWithinSendWindow(
+  start: string | null,
+  end: string | null,
+  now: Date = new Date()
+): boolean {
+  const startMin = parseMinutes(start);
+  const endMin = parseMinutes(end);
+  if (startMin === null || endMin === null || startMin === endMin) {
+    return true;
+  }
+  const currentMin = now.getHours() * 60 + now.getMinutes();
+  if (startMin < endMin) {
+    return currentMin >= startMin && currentMin <= endMin;
+  }
+  // Overnight window (e.g. 22:00 to 06:00)
+  return currentMin >= startMin || currentMin <= endMin;
+}
+
 export class CampaignWorker {
   private timer: NodeJS.Timeout | null = null;
   private currentTickPromise: Promise<boolean> | null = null;
@@ -57,7 +85,7 @@ export class CampaignWorker {
     const candidates = all.filter((s) => {
       if (!s.enabled) return false;
       if (allowSet && !allowSet.has(s.id)) return false;
-      if (s.sentToday >= s.dailyLimit) return false;
+      if (s.sentToday >= s.effectiveDailyLimit) return false;
       if (s.cooldownUntil && Date.parse(s.cooldownUntil) > now) return false;
       return true;
     });
@@ -101,6 +129,8 @@ export class CampaignWorker {
   private async runTick(): Promise<boolean> {
     let processedAny = false;
 
+    this.db.promoteDueScheduledCampaigns();
+
     const runningCampaigns = this.db.getRunningCampaigns();
     if (runningCampaigns.length === 0) return false;
 
@@ -108,6 +138,10 @@ export class CampaignWorker {
 
     for (const campaign of runningCampaigns) {
       if (this.db.isGlobalPaused()) break;
+
+      if (!isWithinSendWindow(campaign.sendWindowStart, campaign.sendWindowEnd)) {
+        continue;
+      }
 
       // Re-check progress in case all jobs are already done
       this.db.recomputeCampaignProgress(campaign.id);
@@ -134,6 +168,24 @@ export class CampaignWorker {
           campaignId: campaign.id,
           status: 'skipped',
           errorMessage: 'Suppressed / unsubscribed before send',
+        });
+        continue;
+      }
+
+      // Duplicate cooldown protection across campaigns
+      if (
+        campaign.dedupeDays > 0 &&
+        this.db.wasRecipientEmailedRecently(
+          job.recipientEmail,
+          campaign.dedupeDays,
+          campaign.id
+        )
+      ) {
+        this.db.completeJobFailure({
+          jobId: job.id,
+          campaignId: campaign.id,
+          status: 'skipped',
+          errorMessage: `Cooldown: already emailed within ${campaign.dedupeDays} day(s)`,
         });
         continue;
       }
