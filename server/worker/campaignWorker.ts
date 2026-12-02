@@ -1,0 +1,214 @@
+import { prepareEmailContent } from '../ai/providers';
+import { AppDatabase, InternalSenderRecord } from '../db';
+import { MailTransport } from '../mailer/smtpMailer';
+
+function randomDelayBetween(minSec: number, maxSec: number): number {
+  const min = Math.max(1, minSec);
+  const max = Math.max(min, maxSec);
+  return Math.floor(min + Math.random() * (max - min + 1));
+}
+
+function isPermanentRecipientError(message: string): boolean {
+  return /\b(550|551|553|5\.1\.1|user unknown|no such user|mailbox unavailable|invalid address)\b/i.test(
+    message
+  );
+}
+
+export class CampaignWorker {
+  private timer: NodeJS.Timeout | null = null;
+  private currentTickPromise: Promise<boolean> | null = null;
+  private running = false;
+
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly transport: MailTransport,
+    private readonly getUnsubscribeBaseUrl?: () => string | undefined,
+    private readonly pollIntervalMs = 2000
+  ) {}
+
+  public start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.timer = setInterval(() => {
+      void this.tick();
+    }, this.pollIntervalMs);
+  }
+
+  public stop(): void {
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  public isRunning(): boolean {
+    return this.running;
+  }
+
+  public pickNextSender(allowedSenderIds: number[]): InternalSenderRecord | null {
+    const all = this.db.listInternalSenders();
+    const now = Date.now();
+    const allowSet = allowedSenderIds.length > 0 ? new Set(allowedSenderIds) : null;
+
+    const candidates = all.filter((s) => {
+      if (!s.enabled) return false;
+      if (allowSet && !allowSet.has(s.id)) return false;
+      if (s.sentToday >= s.dailyLimit) return false;
+      if (s.cooldownUntil && Date.parse(s.cooldownUntil) > now) return false;
+      return true;
+    });
+
+    if (candidates.length === 0) return null;
+
+    // Fair rotation: prefer senders that haven't sent recently (oldest lastSentAt first)
+    candidates.sort((a, b) => {
+      const aTime = a.lastSentAt ? Date.parse(a.lastSentAt) : 0;
+      const bTime = b.lastSentAt ? Date.parse(b.lastSentAt) : 0;
+      if (aTime !== bTime) return aTime - bTime;
+      return a.sentToday - b.sentToday;
+    });
+
+    return candidates[0];
+  }
+
+  public async waitForIdle(): Promise<void> {
+    if (this.currentTickPromise) {
+      await this.currentTickPromise;
+    }
+  }
+
+  public tick(): Promise<boolean> {
+    if (this.currentTickPromise) {
+      return Promise.resolve(false);
+    }
+    if (this.db.isGlobalPaused()) {
+      return Promise.resolve(false);
+    }
+
+    const promise = this.runTick().finally(() => {
+      if (this.currentTickPromise === promise) {
+        this.currentTickPromise = null;
+      }
+    });
+    this.currentTickPromise = promise;
+    return promise;
+  }
+
+  private async runTick(): Promise<boolean> {
+    let processedAny = false;
+
+    const runningCampaigns = this.db.getRunningCampaigns();
+    if (runningCampaigns.length === 0) return false;
+
+    const aiConfig = this.db.getInternalAIConfig();
+
+    for (const campaign of runningCampaigns) {
+      if (this.db.isGlobalPaused()) break;
+
+      // Re-check progress in case all jobs are already done
+      this.db.recomputeCampaignProgress(campaign.id);
+      const fresh = this.db.getCampaign(campaign.id);
+      if (!fresh || fresh.status !== 'running') continue;
+
+      const sender = this.pickNextSender(campaign.senderIds);
+      if (!sender) {
+        continue;
+      }
+
+      const job = this.db.claimNextPendingJob(campaign.id);
+      if (!job) {
+        this.db.recomputeCampaignProgress(campaign.id);
+        continue;
+      }
+
+      processedAny = true;
+
+      // Check suppression list dynamically before sending
+      if (this.db.isSuppressed(job.recipientEmail)) {
+        this.db.completeJobFailure({
+          jobId: job.id,
+          campaignId: campaign.id,
+          status: 'skipped',
+          errorMessage: 'Suppressed / unsubscribed before send',
+        });
+        continue;
+      }
+
+      this.db.markSenderSending(sender.id);
+
+      try {
+        const baseUrl = this.getUnsubscribeBaseUrl?.();
+        const prepared = await prepareEmailContent({
+          subjectTemplate: campaign.subjectTemplate,
+          bodyHtmlTemplate: campaign.bodyHtmlTemplate,
+          bodyTextTemplate: campaign.bodyTextTemplate,
+          variables: job.variables,
+          recipientEmail: job.recipientEmail,
+          protectedTokens: campaign.protectedTokens,
+          aiMode: campaign.aiMode,
+          aiConfig,
+          includeUnsubscribe: campaign.includeUnsubscribe,
+          unsubscribeBaseUrl: baseUrl,
+        });
+
+        const unsubUrl =
+          campaign.includeUnsubscribe && baseUrl
+            ? `${baseUrl.replace(/\/$/, '')}/api/unsubscribe?email=${encodeURIComponent(job.recipientEmail)}`
+            : undefined;
+
+        await this.transport.send(sender, {
+          to: job.recipientEmail,
+          subject: prepared.subject,
+          text: prepared.bodyText,
+          html: prepared.bodyHtml,
+          unsubscribeUrl: unsubUrl,
+        });
+
+        const delaySec = randomDelayBetween(sender.minDelaySec, sender.maxDelaySec);
+        this.db.recordSenderSuccess(sender.id, delaySec);
+        this.db.completeJobSuccess({
+          jobId: job.id,
+          campaignId: campaign.id,
+          senderId: sender.id,
+          senderEmail: sender.email,
+          finalSubject: prepared.subject,
+          finalBodyPreview: prepared.bodyText,
+          aiUsed: prepared.providerLabel,
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+
+        if (isPermanentRecipientError(errMsg)) {
+          const delaySec = randomDelayBetween(sender.minDelaySec, sender.maxDelaySec);
+          this.db.recordSenderSuccess(sender.id, delaySec);
+          this.db.completeJobFailure({
+            jobId: job.id,
+            campaignId: campaign.id,
+            senderId: sender.id,
+            senderEmail: sender.email,
+            errorMessage: errMsg,
+            status: 'failed',
+          });
+        } else {
+          // Put sender on a brief error cooldown so another healthy sender can rotate in
+          this.db.recordSenderError(sender.id, errMsg, 90);
+          if (job.attempts < 3) {
+            this.db.requeueJob(job.id, campaign.id, `Retrying after error on ${sender.email}: ${errMsg}`);
+          } else {
+            this.db.completeJobFailure({
+              jobId: job.id,
+              campaignId: campaign.id,
+              senderId: sender.id,
+              senderEmail: sender.email,
+              errorMessage: errMsg,
+              status: 'failed',
+            });
+          }
+        }
+      }
+    }
+
+    return processedAny;
+  }
+}

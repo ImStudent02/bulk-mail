@@ -1,0 +1,765 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import cors from 'cors';
+import express, { Express, NextFunction, Request, Response } from 'express';
+import multer from 'multer';
+import {
+  AIConfigUpdateInput,
+  AIMode,
+  CampaignCreateInput,
+  SenderUpsertInput,
+} from '../shared/types';
+import { createAIProvider, prepareEmailContent } from './ai/providers';
+import { AppDatabase, InternalSenderRecord } from './db';
+import { MailTransport } from './mailer/smtpMailer';
+import { getLanUrls } from './network';
+import { parseEmailBodyFile, textToCleanHtml } from './parsers/bodyParser';
+import { parseRecipientListInput } from './parsers/listParser';
+import { SENDER_PRESETS } from './presets';
+import { CampaignWorker } from './worker/campaignWorker';
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 15 * 1024 * 1024 },
+});
+
+export interface AppDependencies {
+  db: AppDatabase;
+  transport: MailTransport;
+  worker: CampaignWorker;
+  port: number;
+  clientDistDir?: string;
+}
+
+function parseIdParam(raw: unknown): number | null {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+export function createApp(deps: AppDependencies): Express {
+  const { db, transport, worker, port } = deps;
+  const app = express();
+
+  app.use(cors());
+  app.use(express.json({ limit: '5mb' }));
+  app.use(express.urlencoded({ extended: true }));
+
+  // -------------------- System & LAN Status --------------------
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/system/status', (_req, res) => {
+    const senders = db.listSenders();
+    const campaigns = db.listCampaigns();
+    const enabledSenders = senders.filter((s) => s.enabled);
+    res.json({
+      globalPaused: db.isGlobalPaused(),
+      workerRunning: worker.isRunning(),
+      activeCampaigns: campaigns.filter((c) => c.status === 'running').length,
+      enabledSenders: enabledSenders.length,
+      totalSentToday: senders.reduce((sum, s) => sum + s.sentToday, 0),
+      totalDailyCapacity: enabledSenders.reduce((sum, s) => sum + s.dailyLimit, 0),
+      lanUrls: getLanUrls(port),
+      port,
+    });
+  });
+
+  app.post('/api/system/pause', (req, res) => {
+    const paused = Boolean(req.body?.paused);
+    db.setGlobalPaused(paused);
+    if (!paused) {
+      void worker.tick();
+    }
+    res.json({ globalPaused: db.isGlobalPaused() });
+  });
+
+  app.get('/api/presets', (_req, res) => {
+    res.json(SENDER_PRESETS);
+  });
+
+  // -------------------- Sender Control Panel --------------------
+
+  app.get('/api/senders', (_req, res) => {
+    res.json(db.listSenders());
+  });
+
+  app.post('/api/senders', (req, res) => {
+    const body = req.body as Partial<SenderUpsertInput>;
+    if (!body.email || !body.smtpHost || !body.smtpUser || !body.smtpPass) {
+      res.status(400).json({
+        error: 'email, smtpHost, smtpUser, and smtpPass are required.',
+      });
+      return;
+    }
+
+    const created = db.createSender({
+      name: body.name?.trim() || body.email.trim(),
+      email: body.email,
+      replyTo: body.replyTo ?? '',
+      providerPreset: body.providerPreset ?? 'custom',
+      smtpHost: body.smtpHost,
+      smtpPort: Number(body.smtpPort) || 587,
+      smtpSecure: Boolean(body.smtpSecure),
+      smtpUser: body.smtpUser,
+      smtpPass: body.smtpPass,
+      dailyLimit: Number(body.dailyLimit) || 50,
+      minDelaySec: Number(body.minDelaySec) || 15,
+      maxDelaySec: Number(body.maxDelaySec) || 45,
+      enabled: body.enabled ?? true,
+    });
+    res.status(201).json(created);
+  });
+
+  app.put('/api/senders/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const updated = db.updateSender(id, req.body as Partial<SenderUpsertInput>);
+    if (!updated) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/senders/:id/toggle', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const existing = db.getInternalSender(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    const nextEnabled =
+      req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !existing.enabled;
+    const updated = db.setSenderEnabled(id, nextEnabled);
+    if (nextEnabled) void worker.tick();
+    res.json(updated);
+  });
+
+  app.post('/api/senders/:id/reset-counter', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const updated = db.resetSenderCounter(id);
+    if (!updated) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/senders/:id/test', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const sender = db.getInternalSender(id);
+    if (!sender) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    const result = await transport.verify(sender);
+    if (!result.ok) {
+      db.recordSenderError(sender.id, result.message, 10);
+    } else {
+      db.setSenderEnabled(sender.id, sender.enabled);
+    }
+    res.json(result);
+  });
+
+  app.post('/api/senders/test-connection', async (req, res) => {
+    const b = req.body as Partial<SenderUpsertInput> & { id?: number };
+    let pass = b.smtpPass ?? '';
+    if (!pass && b.id) {
+      pass = db.getInternalSender(b.id)?.smtpPass ?? '';
+    }
+    if (!b.smtpHost || !b.smtpUser || !pass) {
+      res.status(400).json({
+        ok: false,
+        message: 'SMTP Host, Username, and Password are required to test connection.',
+      });
+      return;
+    }
+    const tempSender: InternalSenderRecord = {
+      id: b.id ?? 0,
+      name: b.name || b.email || 'Test Sender',
+      email: b.email || b.smtpUser,
+      replyTo: b.replyTo || '',
+      providerPreset: b.providerPreset || 'custom',
+      smtpHost: b.smtpHost,
+      smtpPort: Number(b.smtpPort) || 587,
+      smtpSecure: Boolean(b.smtpSecure),
+      smtpUser: b.smtpUser,
+      smtpPass: pass,
+      hasPassword: true,
+      dailyLimit: 50,
+      sentToday: 0,
+      sentTodayDate: '',
+      minDelaySec: 15,
+      maxDelaySec: 45,
+      enabled: true,
+      status: 'idle',
+      lastError: null,
+      lastSentAt: null,
+      cooldownUntil: null,
+      createdAt: '',
+    };
+    const result = await transport.verify(tempSender);
+    res.json(result);
+  });
+
+  app.delete('/api/senders/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid sender ID' });
+      return;
+    }
+    const deleted = db.deleteSender(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Sender not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // -------------------- Recipient Lists (Excel / CSV / TXT / Paste) --------------------
+
+  app.get('/api/lists', (_req, res) => {
+    res.json(db.listRecipientLists());
+  });
+
+  app.get('/api/lists/:id/recipients', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    const list = db.getRecipientList(id);
+    if (!list) {
+      res.status(404).json({ error: 'List not found' });
+      return;
+    }
+    const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 150));
+    res.json({ list, recipients: db.getRecipientsByList(id, limit) });
+  });
+
+  app.post('/api/lists/preview', upload.single('file'), (req, res) => {
+    try {
+      const suppressedSet = new Set(
+        db.listSuppressions().map((s) => s.email.toLowerCase())
+      );
+      const parsed = parseRecipientListInput({
+        buffer: req.file?.buffer,
+        rawText: typeof req.body?.rawText === 'string' ? req.body.rawText : undefined,
+        filename: req.file?.originalname || req.body?.filename || 'pasted-list.txt',
+        selectedSheet:
+          typeof req.body?.selectedSheet === 'string' ? req.body.selectedSheet : undefined,
+        emailColumnOverride:
+          typeof req.body?.emailColumn === 'string' ? req.body.emailColumn : undefined,
+        nameColumnOverride:
+          typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
+        suppressedEmails: suppressedSet,
+      });
+      res.json(parsed.preview);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to parse recipient list',
+      });
+    }
+  });
+
+  app.post('/api/lists/import', upload.single('file'), (req, res) => {
+    try {
+      const suppressedSet = new Set(
+        db.listSuppressions().map((s) => s.email.toLowerCase())
+      );
+      const filename =
+        req.file?.originalname || req.body?.filename || 'pasted-list.txt';
+      const parsed = parseRecipientListInput({
+        buffer: req.file?.buffer,
+        rawText: typeof req.body?.rawText === 'string' ? req.body.rawText : undefined,
+        filename,
+        selectedSheet:
+          typeof req.body?.selectedSheet === 'string' ? req.body.selectedSheet : undefined,
+        emailColumnOverride:
+          typeof req.body?.emailColumn === 'string' ? req.body.emailColumn : undefined,
+        nameColumnOverride:
+          typeof req.body?.nameColumn === 'string' ? req.body.nameColumn : undefined,
+        suppressedEmails: suppressedSet,
+      });
+
+      if (parsed.rows.length === 0) {
+        res.status(400).json({ error: 'No rows found in uploaded list.' });
+        return;
+      }
+
+      const listName =
+        (typeof req.body?.listName === 'string' && req.body.listName.trim()) ||
+        filename.replace(/\.[^.]+$/, '') ||
+        'Imported List';
+
+      const created = db.createRecipientList(
+        listName,
+        filename,
+        parsed.preview.columns,
+        parsed.rows
+      );
+      res.status(201).json({ list: created, preview: parsed.preview });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to import recipient list',
+      });
+    }
+  });
+
+  app.delete('/api/lists/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    try {
+      const deleted = db.deleteRecipientList(id);
+      if (!deleted) {
+        res.status(404).json({ error: 'List not found' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(409).json({
+        error: 'Cannot delete this list because a campaign references it. Delete the campaign first.',
+      });
+    }
+  });
+
+  // -------------------- Email Body File Parser & Templates (50-50) --------------------
+
+  app.post('/api/body/parse', upload.single('file'), async (req, res) => {
+    if (!req.file) {
+      res.status(400).json({ error: 'Please upload a .docx, .html, .md, or .txt file.' });
+      return;
+    }
+    try {
+      const parsed = await parseEmailBodyFile(req.file.buffer, req.file.originalname);
+      res.json(parsed);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to parse email body file',
+      });
+    }
+  });
+
+  app.get('/api/templates', (_req, res) => {
+    res.json(db.listTemplates());
+  });
+
+  app.post('/api/templates', (req, res) => {
+    const { name, subject, bodyHtml, bodyText, sourceType, sourceFilename } = req.body ?? {};
+    if (!name || !subject) {
+      res.status(400).json({ error: 'Template name and subject are required.' });
+      return;
+    }
+    const text = String(bodyText ?? '').trim();
+    const html = String(bodyHtml ?? '').trim() || textToCleanHtml(text);
+    const created = db.createTemplate({
+      name: String(name),
+      subject: String(subject),
+      bodyHtml: html,
+      bodyText: text,
+      sourceType: sourceType ?? 'editor',
+      sourceFilename: sourceFilename ?? null,
+    });
+    res.status(201).json(created);
+  });
+
+  app.delete('/api/templates/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid template ID' });
+      return;
+    }
+    const deleted = db.deleteTemplate(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Template not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // -------------------- Pluggable AI Layer --------------------
+
+  app.get('/api/ai/config', (_req, res) => {
+    res.json(db.getPublicAIConfig());
+  });
+
+  app.put('/api/ai/config', (req, res) => {
+    const updated = db.updateAIConfig(req.body as AIConfigUpdateInput);
+    res.json(updated);
+  });
+
+  app.post('/api/ai/test', async (req, res) => {
+    const existing = db.getInternalAIConfig();
+    const override = (req.body ?? {}) as Partial<AIConfigUpdateInput>;
+    const merged = {
+      ...existing,
+      mode: (override.mode ?? existing.mode) as AIMode,
+      providerName: override.providerName ?? existing.providerName,
+      endpointUrl: override.endpointUrl ?? existing.endpointUrl,
+      model: override.model ?? existing.model,
+      apiKey: override.apiKey ? override.apiKey : existing.apiKey,
+      systemPrompt: override.systemPrompt ?? existing.systemPrompt,
+      temperature: override.temperature ?? existing.temperature,
+    };
+    const provider = createAIProvider(merged.mode, merged);
+    const result = await provider.testConnection();
+    res.json(result);
+  });
+
+  app.post('/api/ai/preview', async (req, res) => {
+    try {
+      const {
+        subjectTemplate,
+        bodyHtmlTemplate,
+        bodyTextTemplate,
+        aiMode,
+        protectedTokens,
+        sampleVariables,
+        recipientEmail,
+        includeUnsubscribe,
+        count,
+      } = req.body ?? {};
+
+      const aiConfig = db.getInternalAIConfig();
+      const mode: AIMode = aiMode ?? aiConfig.mode;
+      const sampleCount = Math.min(3, Math.max(1, Number(count) || 2));
+      const baseVars = (sampleVariables ?? { name: 'Alex', company: 'Acme Co' }) as Record<
+        string,
+        string
+      >;
+      const tokens = Array.isArray(protectedTokens)
+        ? protectedTokens.map(String)
+        : [];
+
+      const previews = [];
+      for (let i = 0; i < sampleCount; i++) {
+        const result = await prepareEmailContent({
+          subjectTemplate: String(subjectTemplate ?? ''),
+          bodyHtmlTemplate: String(bodyHtmlTemplate ?? ''),
+          bodyTextTemplate: String(bodyTextTemplate ?? ''),
+          variables: baseVars,
+          recipientEmail: String(recipientEmail || 'preview@example.com'),
+          protectedTokens: tokens,
+          aiMode: mode,
+          aiConfig,
+          includeUnsubscribe: Boolean(includeUnsubscribe),
+        });
+        previews.push(result);
+      }
+
+      res.json({ previews });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Preview generation failed',
+      });
+    }
+  });
+
+  // -------------------- Campaigns & Queue Control --------------------
+
+  app.get('/api/campaigns', (_req, res) => {
+    res.json(db.listCampaigns());
+  });
+
+  app.get('/api/campaigns/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const campaign = db.getCampaign(id);
+    if (!campaign) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    res.json(campaign);
+  });
+
+  app.get('/api/campaigns/:id/jobs', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const limit = Math.min(500, Math.max(20, Number(req.query.limit) || 150));
+    res.json(db.listCampaignJobs(id, limit));
+  });
+
+  app.post('/api/campaigns', (req, res) => {
+    try {
+      const body = req.body as Partial<CampaignCreateInput>;
+      if (!body.name || !body.listId || !body.subjectTemplate) {
+        res.status(400).json({
+          error: 'Campaign name, recipient list, and subject are required.',
+        });
+        return;
+      }
+      const bodyText = String(body.bodyTextTemplate ?? '').trim();
+      const bodyHtml = String(body.bodyHtmlTemplate ?? '').trim() || textToCleanHtml(bodyText);
+      if (!bodyText && !bodyHtml) {
+        res.status(400).json({ error: 'Email body cannot be empty.' });
+        return;
+      }
+
+      const created = db.createCampaign({
+        name: body.name,
+        listId: Number(body.listId),
+        subjectTemplate: body.subjectTemplate,
+        bodyHtmlTemplate: bodyHtml,
+        bodyTextTemplate: bodyText,
+        bodySourceType: body.bodySourceType ?? 'editor',
+        aiMode: body.aiMode ?? 'none',
+        protectedTokens: Array.isArray(body.protectedTokens) ? body.protectedTokens : [],
+        senderIds: Array.isArray(body.senderIds) ? body.senderIds.map(Number) : [],
+        includeUnsubscribe: body.includeUnsubscribe ?? true,
+        startImmediately: body.startImmediately ?? false,
+      });
+
+      if (created.status === 'running') {
+        void worker.tick();
+      }
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to create campaign',
+      });
+    }
+  });
+
+  app.post('/api/campaigns/:id/start', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const updated = db.setCampaignStatus(id, 'running');
+    if (!updated) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    void worker.tick();
+    res.json(updated);
+  });
+
+  app.post('/api/campaigns/:id/pause', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const updated = db.setCampaignStatus(id, 'paused');
+    if (!updated) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/campaigns/:id/resume', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const updated = db.setCampaignStatus(id, 'running');
+    if (!updated) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    void worker.tick();
+    res.json(updated);
+  });
+
+  app.post('/api/campaigns/:id/stop', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const updated = db.setCampaignStatus(id, 'stopped');
+    if (!updated) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/campaigns/:id/retry-failed', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const updated = db.retryFailedJobs(id);
+    if (!updated) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    void worker.tick();
+    res.json(updated);
+  });
+
+  app.post('/api/campaigns/send-test', async (req, res) => {
+    try {
+      const {
+        senderId,
+        testEmail,
+        subjectTemplate,
+        bodyHtmlTemplate,
+        bodyTextTemplate,
+        aiMode,
+        protectedTokens,
+        sampleVariables,
+        includeUnsubscribe,
+      } = req.body ?? {};
+
+      if (!senderId || !testEmail) {
+        res.status(400).json({ error: 'Select a sender and enter a test recipient email.' });
+        return;
+      }
+
+      const sender = db.getInternalSender(Number(senderId));
+      if (!sender) {
+        res.status(404).json({ error: 'Selected sender not found.' });
+        return;
+      }
+
+      const aiConfig = db.getInternalAIConfig();
+      const prepared = await prepareEmailContent({
+        subjectTemplate: String(subjectTemplate ?? 'Test Email'),
+        bodyHtmlTemplate: String(bodyHtmlTemplate ?? ''),
+        bodyTextTemplate: String(bodyTextTemplate ?? ''),
+        variables: (sampleVariables ?? { name: 'Test User' }) as Record<string, string>,
+        recipientEmail: String(testEmail),
+        protectedTokens: Array.isArray(protectedTokens) ? protectedTokens.map(String) : [],
+        aiMode: (aiMode ?? 'none') as AIMode,
+        aiConfig,
+        includeUnsubscribe: Boolean(includeUnsubscribe),
+      });
+
+      const sent = await transport.send(sender, {
+        to: String(testEmail),
+        subject: `[TEST] ${prepared.subject}`,
+        text: prepared.bodyText,
+        html: prepared.bodyHtml,
+      });
+
+      res.json({
+        ok: true,
+        message: `Test email sent from ${sender.email} to ${testEmail} (${sent.messageId}).`,
+        preview: prepared,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to send test email',
+      });
+    }
+  });
+
+  app.delete('/api/campaigns/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const deleted = db.deleteCampaign(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // -------------------- Suppressions & Unsubscribe --------------------
+
+  app.get('/api/suppressions', (_req, res) => {
+    res.json(db.listSuppressions());
+  });
+
+  app.post('/api/suppressions', (req, res) => {
+    const email = String(req.body?.email ?? '').trim();
+    const reason = String(req.body?.reason ?? 'manual').trim();
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Valid email address is required.' });
+      return;
+    }
+    const created = db.addSuppression(email, reason);
+    res.status(201).json(created);
+  });
+
+  app.delete('/api/suppressions/:id', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid suppression ID' });
+      return;
+    }
+    const deleted = db.removeSuppression(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Entry not found' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/unsubscribe', (req, res) => {
+    const email = String(req.query.email ?? '').trim();
+    if (email && email.includes('@')) {
+      db.addSuppression(email, 'unsubscribed');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html>
+  <head><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Unsubscribed</title></head>
+  <body style="font-family:system-ui,sans-serif;max-width:480px;margin:60px auto;padding:20px;text-align:center;color:#0f172a;">
+    <h2>You have been unsubscribed</h2>
+    <p style="color:#475569;">${email ? `${email.replace(/[<>&"]/g, '')} has been removed from future mailings.` : 'You have been removed from future mailings.'}</p>
+  </body>
+</html>`);
+  });
+
+  app.post('/api/unsubscribe', (req, res) => {
+    const email = String(req.body?.email ?? req.query.email ?? '').trim();
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Valid email required' });
+      return;
+    }
+    db.addSuppression(email, 'unsubscribed');
+    res.json({ ok: true, email });
+  });
+
+  // Error handler for Multer / unexpected JSON issues
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    res.status(400).json({ error: err.message || 'Request error' });
+  });
+
+  // Serve built React SPA if present
+  if (deps.clientDistDir && fs.existsSync(deps.clientDistDir)) {
+    app.use(express.static(deps.clientDistDir));
+    app.get(/^(?!\/api).*/, (_req, res) => {
+      res.sendFile(path.join(deps.clientDistDir!, 'index.html'));
+    });
+  }
+
+  return app;
+}
