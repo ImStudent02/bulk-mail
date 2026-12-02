@@ -219,3 +219,55 @@ test('LocalLlamaManager scans GGUF models safely and ignores temporary weight fi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OpenAICompatibleRewriteProvider normalizes pasted /chat/completions URLs and strips <think> tags', async () => {
+  let seenPath = '';
+  const server = http.createServer((req, res) => {
+    seenPath = req.url ?? '';
+    res.setHeader('Content-Type', 'application/json');
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content:
+                '<think>Consider {draft: "bad"}</think>\n```json\n{"subject":"Clean Subject","body":"Hi Sam, SAVE15 works cleanly."}\n```',
+            },
+          },
+        ],
+      })
+    );
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+
+  try {
+    const out = await prepareEmailContent({
+      subjectTemplate: 'Offer',
+      bodyHtmlTemplate: '',
+      bodyTextTemplate: 'Hi {{name}}, SAVE15 is live.',
+      variables: { name: 'Sam' },
+      recipientEmail: 'sam@example.com',
+      protectedTokens: ['SAVE15'],
+      aiMode: 'openai_compatible',
+      aiConfig: {
+        ...baseConfig,
+        mode: 'openai_compatible',
+        providerName: 'NVIDIA NIM',
+        endpointUrl: `http://127.0.0.1:${addr.port}/v1/chat/completions`,
+        model: 'mistralai/mistral-large-4-1t-a52b',
+        fallbackToTemplate: false,
+      },
+      includeUnsubscribe: false,
+    });
+
+    assert.equal(seenPath, '/v1/chat/completions');
+    assert.equal(out.subject, 'Clean Subject');
+    assert.equal(out.bodyText, 'Hi Sam, SAVE15 works cleanly.');
+    assert.equal(out.fallbackUsed, false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -76,7 +76,10 @@ ${bodyText}`;
 }
 
 function parseJsonRewrite(rawContent: string): { subject: string; body: string } | null {
-  const trimmed = rawContent.trim();
+  const withoutThink = rawContent
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+  const trimmed = withoutThink || rawContent.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : trimmed;
 
@@ -151,7 +154,10 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
   constructor(private readonly config: InternalAIConfig) {}
 
   private baseUrl(): string {
-    return (this.config.endpointUrl || 'http://localhost:11434').replace(/\/+$/, '');
+    return (this.config.endpointUrl || 'http://localhost:11434')
+      .trim()
+      .replace(/\/+$/, '')
+      .replace(/\/api\/(chat|generate)$/i, '');
   }
 
   async testConnection() {
@@ -239,7 +245,10 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
   constructor(private readonly config: InternalAIConfig) {}
 
   private baseUrl(): string {
-    return (this.config.endpointUrl || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
+    return (this.config.endpointUrl || 'https://api.groq.com/openai/v1')
+      .trim()
+      .replace(/\/+$/, '')
+      .replace(/\/chat\/completions$/i, '');
   }
 
   async testConnection() {

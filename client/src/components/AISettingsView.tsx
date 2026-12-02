@@ -179,7 +179,12 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
       setProviderName('Built-in Spintax');
     } else if (nextMode === 'ollama') {
       setProviderName('Local Ollama');
-      if (!endpointUrl || endpointUrl.includes('groq') || endpointUrl.includes('generativelanguage')) {
+      if (
+        !endpointUrl ||
+        endpointUrl.includes('groq') ||
+        endpointUrl.includes('generativelanguage') ||
+        endpointUrl.includes('nvidia.com')
+      ) {
         setEndpointUrl('http://localhost:11434');
       }
       if (!model) setModel('llama3.2:3b');
@@ -192,7 +197,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
     }
   };
 
-  const applyOpenAIPreset = (preset: 'llamacpp' | 'groq' | 'gemini' | 'lmstudio') => {
+  const applyOpenAIPreset = (
+    preset: 'llamacpp' | 'nvidia' | 'groq' | 'gemini' | 'lmstudio'
+  ) => {
     if (preset === 'llamacpp') {
       setProviderName('Local llama.cpp');
       setEndpointUrl(`http://127.0.0.1:${llamaPort || 8081}/v1`);
@@ -202,6 +209,10 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           llamaStatus?.models?.[0]?.filename ||
           'local-model'
       );
+    } else if (preset === 'nvidia') {
+      setProviderName('NVIDIA NIM (Free Credits)');
+      setEndpointUrl('https://integrate.api.nvidia.com/v1');
+      setModel('mistralai/mistral-large-4-1t-a52b');
     } else if (preset === 'groq') {
       setProviderName('Groq Free Tier');
       setEndpointUrl('https://api.groq.com/openai/v1');
@@ -643,7 +654,7 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
             {
               id: 'openai_compatible' as AIMode,
               title: 'OpenAI-Compat API',
-              desc: 'Groq, Gemini free tier, LM Studio, custom',
+              desc: 'NVIDIA NIM, Groq, Gemini, llama.cpp, LM Studio',
             },
           ].map((opt) => (
             <button
@@ -675,6 +686,13 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-900 hover:bg-emerald-100"
                 >
                   Local llama.cpp (8081)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyOpenAIPreset('nvidia')}
+                  className="rounded-lg border border-lime-300 bg-lime-50 px-2.5 py-1 text-xs font-semibold text-lime-900 hover:bg-lime-100"
+                >
+                  NVIDIA NIM
                 </button>
                 <button
                   type="button"
