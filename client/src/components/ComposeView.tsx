@@ -130,6 +130,8 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     current: number;
     total: number;
   } | null>(null);
+  const [variantElapsedSec, setVariantElapsedSec] = useState(0);
+  const [variantError, setVariantError] = useState<string | null>(null);
   const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
   const variantAbortRef = useRef<AbortController | null>(null);
 
@@ -138,6 +140,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       variantAbortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!generatingVariants) {
+      setVariantElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const id = setInterval(() => {
+      setVariantElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [generatingVariants]);
 
   // Preview & Test Send
   const [previews, setPreviews] = useState<PreviewOutputItem[]>([]);
@@ -463,6 +477,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     const controller = new AbortController();
     variantAbortRef.current = controller;
     setGeneratingVariants(true);
+    setVariantError(null);
     setVariantProgress({ current: 0, total: variantCount });
     setAiMode('variant_pool');
 
@@ -493,7 +508,9 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         return;
       }
       if (res.variants.length === 0) {
-        onToast('No distinct new versions could be generated from this message.', 'error');
+        const msg = 'No distinct new versions could be generated from this message.';
+        setVariantError(msg);
+        onToast(msg, 'error');
         return;
       }
       const validCount = res.variants.filter((v) => v.validationWarnings.length === 0).length;
@@ -501,10 +518,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         `Created ${res.variants.length} version${res.variants.length === 1 ? '' : 's'} (${validCount} ready to send).`
       );
     } catch (err) {
-      onToast(
-        err instanceof Error ? err.message : 'Could not generate email versions',
-        'error'
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Could not generate email versions';
+      setVariantError(msg);
+      onToast(msg, 'error');
     } finally {
       variantAbortRef.current = null;
       setGeneratingVariants(false);
@@ -1444,7 +1461,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   {generatingVariants
-                    ? `Creating ${variantProgress ? `${variantProgress.current}/${variantProgress.total}` : '...'}`
+                    ? `Creating ${variantProgress ? `${variantProgress.current}/${variantProgress.total}` : ''} (${variantElapsedSec}s)`
                     : 'Create with AI'}
                 </button>
 
@@ -1481,6 +1498,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                       type="button"
                       onClick={() => {
                         setVariants([]);
+                        setVariantError(null);
                         setEditingVariantId(null);
                       }}
                       className="font-semibold text-rose-600 hover:underline"
@@ -1503,6 +1521,22 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 )}
               </div>
             </div>
+
+            {variantError && (
+              <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
+                <span>
+                  <strong>AI generation note:</strong> {variantError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setVariantError(null)}
+                  className="rounded p-0.5 text-rose-600 hover:bg-rose-100"
+                  title="Dismiss"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             {validatedVariants.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-300 bg-white p-4 text-center text-xs text-slate-500">

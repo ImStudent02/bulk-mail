@@ -270,7 +270,7 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
         return { ok: false, message: `Provider returned HTTP ${res.status}` };
       }
       const data = (await res.json()) as { data?: Array<{ id: string }> };
-      const models = (data.data ?? []).slice(0, 20).map((m) => m.id);
+      const models = (data.data ?? []).slice(0, 50).map((m) => m.id);
       return {
         ok: true,
         models,
@@ -300,20 +300,51 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
       headers.Authorization = `Bearer ${this.config.apiKey}`;
     }
 
-    const signal = input.signal
-      ? AbortSignal.any([AbortSignal.timeout(120000), input.signal])
-      : AbortSignal.timeout(120000);
+    const modelName = this.config.model || 'llama-3.3-70b-versatile';
+    const baseUrl = this.baseUrl();
+    const isNvidia = /integrate\.api\.nvidia\.com/i.test(baseUrl);
 
-    const res = await fetch(`${this.baseUrl()}/chat/completions`, {
-      method: 'POST',
-      headers,
-      signal,
-      body: JSON.stringify({
-        model: this.config.model || 'llama-3.3-70b-versatile',
+    const basePayload: Record<string, unknown> = {
+      model: modelName,
+      messages,
+      temperature: this.config.temperature,
+    };
+
+    if (isNvidia) {
+      basePayload.max_tokens = 2048;
+      if (/mistral-large-4/i.test(modelName)) {
+        // Without explicit low reasoning effort, Mistral Large 4 defaults to heavy reasoning (>120s)
+        basePayload.reasoning_effort = 'low';
+      } else if (/nemotron.*(lightning|ultra|nano)/i.test(modelName)) {
+        basePayload.chat_template_kwargs = { enable_thinking: false };
+      }
+    }
+
+    const postCompletion = (payload: Record<string, unknown>) =>
+      fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers,
+        signal: input.signal
+          ? AbortSignal.any([AbortSignal.timeout(120000), input.signal])
+          : AbortSignal.timeout(120000),
+        body: JSON.stringify(payload),
+      });
+
+    let res = await postCompletion(basePayload);
+    if (
+      res.status === 400 &&
+      isNvidia &&
+      (basePayload.reasoning_effort !== undefined ||
+        basePayload.chat_template_kwargs !== undefined)
+    ) {
+      // Fallback cleanly if an updated NVIDIA NIM model does not accept extra reasoning flags
+      res = await postCompletion({
+        model: modelName,
         messages,
         temperature: this.config.temperature,
-      }),
-    });
+        max_tokens: 2048,
+      });
+    }
 
     if (!res.ok) {
       throw new Error(`AI API error (${res.status}): ${await res.text()}`);
@@ -443,12 +474,13 @@ export async function generateVariantPool(params: {
 
     let bestRewrite: RewriteOutput | null = null;
     let bestWarnings: string[] = [];
+    let lastAttemptError: unknown = null;
     const maxAttempts = effectiveMode === 'spintax' ? 4 : 2;
 
-    try {
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        if (params.signal?.aborted) break;
-        const angle = VARIATION_ANGLES[(i + attempt) % VARIATION_ANGLES.length];
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (params.signal?.aborted) break;
+      const angle = VARIATION_ANGLES[(i + attempt) % VARIATION_ANGLES.length];
+      try {
         const rewrite = await provider.rewrite({
           subject: baseSubject,
           bodyText: baseText,
@@ -478,20 +510,25 @@ export async function generateVariantPool(params: {
 
         bestRewrite = rewrite;
         bestWarnings = warnings;
+        lastAttemptError = null;
 
         const isDuplicate = seenSignatures.has(sig);
         if (!isDuplicate && warnings.length === 0) {
           break;
         }
+      } catch (err) {
+        if (params.signal?.aborted) {
+          break;
+        }
+        lastAttemptError = err;
       }
-    } catch (err) {
-      if (params.signal?.aborted) {
-        break;
-      }
-      throw err;
     }
 
-    if (params.signal?.aborted || !bestRewrite) continue;
+    if (params.signal?.aborted) break;
+    if (!bestRewrite) {
+      if (lastAttemptError) throw lastAttemptError;
+      continue;
+    }
 
     const finalSig = normalizeCompare(`${bestRewrite.subject}\n${bestRewrite.bodyText}`);
     if (seenSignatures.has(finalSig)) {

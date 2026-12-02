@@ -210,9 +210,9 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
           'local-model'
       );
     } else if (preset === 'nvidia') {
-      setProviderName('NVIDIA NIM (Free Credits)');
+      setProviderName('NVIDIA NIM (Fast Nemotron)');
       setEndpointUrl('https://integrate.api.nvidia.com/v1');
-      setModel('mistralai/mistral-large-4-1t-a52b');
+      setModel('nvidia/nemotron-3.5-lightning-30b-a3b');
     } else if (preset === 'groq') {
       setProviderName('Groq Free Tier');
       setEndpointUrl('https://api.groq.com/openai/v1');
@@ -753,6 +753,19 @@ export const AISettingsView: React.FC<AISettingsViewProps> = ({
                   onChange={(e) => setModel(e.target.value)}
                   className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
                 />
+                {endpointUrl.includes('nvidia.com') && /mistral-large-4/i.test(model) && (
+                  <p className="mt-1 text-[11px] text-amber-800">
+                    Tip: <code className="font-mono">mistral-large-4-1t-a52b</code> often times out
+                    on emails.{' '}
+                    <button
+                      type="button"
+                      onClick={() => setModel('nvidia/nemotron-3.5-lightning-30b-a3b')}
+                      className="font-semibold underline hover:text-amber-950"
+                    >
+                      Use fast nvidia/nemotron-3.5-lightning-30b-a3b (~2s/version)
+                    </button>
+                  </p>
+                )}
               </div>
             </div>
 

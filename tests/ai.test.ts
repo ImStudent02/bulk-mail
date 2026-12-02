@@ -271,3 +271,64 @@ test('OpenAICompatibleRewriteProvider normalizes pasted /chat/completions URLs a
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('OpenAICompatibleRewriteProvider sets reasoning_effort low on NVIDIA Mistral Large 4 and retries cleanly on 400', async () => {
+  const originalFetch = globalThis.fetch;
+  const capturedPayloads: Array<Record<string, unknown>> = [];
+
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    capturedPayloads.push(body);
+    if (capturedPayloads.length === 1) {
+      return new Response(JSON.stringify({ message: 'unsupported param' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                subject: 'Fast NIM Subject',
+                body: 'Hi Sam, use SAVE15.',
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const out = await prepareEmailContent({
+      subjectTemplate: 'Offer',
+      bodyHtmlTemplate: '',
+      bodyTextTemplate: 'Hi {{name}}, use SAVE15.',
+      variables: { name: 'Sam' },
+      recipientEmail: 'sam@example.com',
+      protectedTokens: ['SAVE15'],
+      aiMode: 'openai_compatible',
+      aiConfig: {
+        ...baseConfig,
+        mode: 'openai_compatible',
+        providerName: 'NVIDIA NIM',
+        endpointUrl: 'https://integrate.api.nvidia.com/v1',
+        model: 'mistralai/mistral-large-4-1t-a52b',
+        apiKey: 'nvapi-test-only',
+        fallbackToTemplate: false,
+      },
+      includeUnsubscribe: false,
+    });
+
+    assert.equal(capturedPayloads.length, 2);
+    assert.equal(capturedPayloads[0].reasoning_effort, 'low');
+    assert.equal(capturedPayloads[0].max_tokens, 2048);
+    assert.equal(capturedPayloads[1].reasoning_effort, undefined);
+    assert.equal(out.subject, 'Fast NIM Subject');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
