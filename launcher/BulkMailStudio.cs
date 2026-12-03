@@ -20,10 +20,12 @@ namespace BulkMailLauncher
         private static string _logPath;
         private static StreamWriter _logWriter;
         private static readonly object _logLock = new object();
+        private static volatile bool _stopping = false;
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            bool openBrowser = Array.IndexOf(args, "--no-browser") < 0;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
@@ -34,7 +36,7 @@ namespace BulkMailLauncher
 
             if (IsPortOpen("127.0.0.1", DefaultPort))
             {
-                OpenUrl("http://localhost:" + DefaultPort);
+                if (openBrowser) OpenUrl("http://localhost:" + DefaultPort);
                 return;
             }
 
@@ -68,20 +70,23 @@ namespace BulkMailLauncher
             BuildTrayIcon();
             StartServer(nodeExe, entryJs);
 
-            Thread opener = new Thread(delegate()
+            if (openBrowser)
             {
-                for (int i = 0; i < 30; i++)
+                Thread opener = new Thread(delegate()
                 {
-                    if (IsPortOpen("127.0.0.1", DefaultPort))
+                    for (int i = 0; i < 30; i++)
                     {
-                        OpenUrl("http://localhost:" + DefaultPort);
-                        return;
+                        if (IsPortOpen("127.0.0.1", DefaultPort))
+                        {
+                            OpenUrl("http://localhost:" + DefaultPort);
+                            return;
+                        }
+                        Thread.Sleep(250);
                     }
-                    Thread.Sleep(250);
-                }
-            });
-            opener.IsBackground = true;
-            opener.Start();
+                });
+                opener.IsBackground = true;
+                opener.Start();
+            }
 
             Application.ApplicationExit += delegate { StopServer(); };
             Application.Run();
@@ -217,7 +222,21 @@ namespace BulkMailLauncher
             {
                 if (e.Data != null) WriteLog("[ERR] " + e.Data);
             };
+            _serverProcess.Exited += delegate
+            {
+                if (!_stopping && _trayIcon != null)
+                {
+                    WriteLog("[WARN] Server exited unexpectedly.");
+                    _trayIcon.ShowBalloonTip(
+                        3500,
+                        "BulkMail Studio Stopped",
+                        "Server exited unexpectedly. Right-click to Open Server Log or Restart.",
+                        ToolTipIcon.Warning
+                    );
+                }
+            };
 
+            _stopping = false;
             _serverProcess.Start();
             _serverProcess.BeginOutputReadLine();
             _serverProcess.BeginErrorReadLine();
@@ -225,11 +244,23 @@ namespace BulkMailLauncher
 
         private static void StopServer()
         {
+            _stopping = true;
             try
             {
                 if (_serverProcess != null && !_serverProcess.HasExited)
                 {
-                    _serverProcess.Kill();
+                    try
+                    {
+                        ProcessStartInfo tk = new ProcessStartInfo("taskkill", "/T /F /PID " + _serverProcess.Id);
+                        tk.UseShellExecute = false;
+                        tk.CreateNoWindow = true;
+                        Process p = Process.Start(tk);
+                        if (p != null) p.WaitForExit(3000);
+                    }
+                    catch
+                    {
+                        _serverProcess.Kill();
+                    }
                     _serverProcess.WaitForExit(2000);
                 }
             }
@@ -298,12 +329,29 @@ namespace BulkMailLauncher
 
             string[] fallbacks = new string[]
             {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe"),
                 @"C:\Program Files\nodejs\node.exe",
                 @"E:\pc\programs\node-v26.13.1-win-x64\node.exe"
             };
             foreach (string fb in fallbacks)
             {
                 if (File.Exists(fb)) return fb;
+            }
+            string customRoot = @"E:\pc\programs";
+            if (Directory.Exists(customRoot))
+            {
+                try
+                {
+                    foreach (string sub in Directory.GetDirectories(customRoot, "node*"))
+                    {
+                        string candidate = Path.Combine(sub, "node.exe");
+                        if (File.Exists(candidate)) return candidate;
+                    }
+                }
+                catch
+                {
+                    // Ignore directory scan errors
+                }
             }
             return null;
         }
