@@ -32,6 +32,41 @@ test('parses Excel .xlsx buffer with auto-detected columns and deduplication', (
   assert.equal(res.rows[0].variables.promo, 'SAVE20');
 });
 
+test('skips merged title banner rows above Excel header row automatically', () => {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['SCHOOLS IN JUNAGADH (GOVT. AIDED + SELF-FINANCED)'],
+    ['Sr. No.', 'School', 'Address', 'Email', 'Phone', 'Medium', 'Type'],
+    [1, 'A.P.Patel Secondary\nSchool,Padariya', 'Bilkha Road', 'tapovan_jnd@yahoo.com', '9825478541', 'Gujarati', 'Self - Financed'],
+    [2, 'Adarsh High School', 'Tal Bhesan', '365adarsh@gmail.com', '9879874901', 'Gujarati', 'Grant-in-Aided'],
+  ]);
+  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 6 } }];
+  XLSX.utils.book_append_sheet(wb, ws, 'Schools');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+  const res = parseRecipientListInput({
+    buffer: buf,
+    filename: 'junagadh-schools.xlsx',
+  });
+
+  assert.equal(res.preview.detectedEmailColumn, 'Email');
+  assert.deepEqual(res.preview.columns, [
+    'Sr. No.',
+    'School',
+    'Address',
+    'Email',
+    'Phone',
+    'Medium',
+    'Type',
+  ]);
+  assert.equal(res.preview.totalRows, 2);
+  assert.equal(res.preview.validCount, 2);
+  assert.equal(res.rows[0].email, 'tapovan_jnd@yahoo.com');
+  assert.equal(res.rows[0].variables.school, 'A.P.Patel Secondary\nSchool,Padariya');
+  assert.equal(res.rows[0].variables.medium, 'Gujarati');
+  assert.equal(res.rows[1].email, '365adarsh@gmail.com');
+});
+
 test('parses headerless txt list and Name <email> lines', () => {
   const res = parseRecipientListInput({
     rawText: 'first@example.com\nJane Doe <jane@example.org>',

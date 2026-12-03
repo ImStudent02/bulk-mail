@@ -71,6 +71,58 @@ function parsePlainTextList(text: string): {
   };
 }
 
+function findHeaderRowIndex(matrix: unknown[][]): {
+  headerIdx: number;
+  startIdx: number;
+} {
+  if (matrix.length === 0) {
+    return { headerIdx: -1, startIdx: 0 };
+  }
+
+  const firstRow = matrix[0].map((c) => String(c ?? '').trim());
+  if (firstRow.some((cell) => isValidEmail(cell))) {
+    return { headerIdx: -1, startIdx: 0 };
+  }
+
+  let bestIdx = 0;
+  let bestScore = -1;
+  const maxScan = Math.min(matrix.length, 10);
+
+  for (let r = 0; r < maxScan; r++) {
+    const cells = matrix[r].map((c) => String(c ?? '').trim());
+    if (cells.some((cell) => isValidEmail(cell))) {
+      // Stop once data rows (containing actual email addresses) begin
+      break;
+    }
+
+    const nonEmpty = cells.filter(Boolean);
+    if (nonEmpty.length === 0) continue;
+
+    let score = nonEmpty.length >= 2 ? nonEmpty.length * 2 : 0;
+    for (const cell of nonEmpty) {
+      if (/^(e[-_ ]?mail|email_address|mail)$/i.test(cell)) {
+        score += 100;
+      } else if (/mail/i.test(cell)) {
+        score += 40;
+      }
+      if (
+        /^(sr\.?\s*no\.?|s\.?\s*no\.?|no\.?|id|name|school|company|organization|phone|mobile|contact|address|city|district|medium|type|status)$/i.test(
+          cell
+        )
+      ) {
+        score += 10;
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = r;
+    }
+  }
+
+  return { headerIdx: bestIdx, startIdx: bestIdx + 1 };
+}
+
 function sheetToRecords(sheet: XLSX.WorkSheet): {
   columns: string[];
   rows: Record<string, string>[];
@@ -85,21 +137,18 @@ function sheetToRecords(sheet: XLSX.WorkSheet): {
     return { columns: [], rows: [] };
   }
 
-  const firstRow = matrix[0].map((c) => String(c ?? '').trim());
-  // Detect headerless sheet when row 0 already contains an email address
-  const row0HasEmail = firstRow.some((cell) => isValidEmail(cell));
-
+  const { headerIdx, startIdx } = findHeaderRowIndex(matrix);
   let headers: string[];
-  let startIdx: number;
 
-  if (row0HasEmail) {
+  if (headerIdx === -1) {
+    const firstRow = matrix[0].map((c) => String(c ?? '').trim());
     headers = firstRow.map((cell, idx) =>
       isValidEmail(cell) ? 'email' : `col_${idx + 1}`
     );
-    startIdx = 0;
   } else {
+    const headerRow = matrix[headerIdx].map((c) => String(c ?? '').trim());
     const seen = new Set<string>();
-    headers = firstRow.map((cell, idx) => {
+    headers = headerRow.map((cell, idx) => {
       const base = cell || `column_${idx + 1}`;
       let candidate = base;
       let suffix = 2;
@@ -109,7 +158,6 @@ function sheetToRecords(sheet: XLSX.WorkSheet): {
       seen.add(candidate.toLowerCase());
       return candidate;
     });
-    startIdx = 1;
   }
 
   const rows: Record<string, string>[] = [];
