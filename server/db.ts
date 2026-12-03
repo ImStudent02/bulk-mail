@@ -24,6 +24,7 @@ import {
   SuppressionDTO,
   TemplateDTO,
 } from '../shared/types';
+import { isValidEmail, sanitizeOcrEmail } from './parsers/listParser';
 import { DEFAULT_AI_SYSTEM_PROMPT } from './presets';
 
 export interface InternalSenderRecord extends SenderDTO {
@@ -715,7 +716,7 @@ export class AppDatabase {
     }
   }
 
-  public getRecipientsByList(listId: number, limit = 200): RecipientRow[] {
+  public getRecipientsByList(listId: number, limit = 2000): RecipientRow[] {
     const suppressedSet = new Set(
       this.listSuppressions().map((s) => s.email.toLowerCase())
     );
@@ -733,6 +734,154 @@ export class AppDatabase {
         isSuppressed: suppressedSet.has(email.toLowerCase()),
       };
     });
+  }
+
+  private recomputeRecipientListCounts(listId: number): RecipientListSummary | null {
+    const agg = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN is_valid = 1 THEN 1 ELSE 0 END) AS valid
+         FROM recipients WHERE list_id = ?`
+      )
+      .get(listId) as { total: number; valid: number | null };
+
+    this.db
+      .prepare('UPDATE recipient_lists SET total_count = ?, valid_count = ? WHERE id = ?')
+      .run(Number(agg.total ?? 0), Number(agg.valid ?? 0), listId);
+
+    return this.getRecipientList(listId);
+  }
+
+  public updateRecipient(
+    listId: number,
+    recipientId: number,
+    patch: { email?: string; name?: string }
+  ): { list: RecipientListSummary; recipient: RecipientRow } | null {
+    const row = this.db
+      .prepare('SELECT * FROM recipients WHERE id = ? AND list_id = ?')
+      .get(recipientId, listId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const currentEmail = String(row.email);
+    const nextEmail =
+      patch.email !== undefined
+        ? sanitizeOcrEmail(patch.email).toLowerCase()
+        : currentEmail;
+
+    if (!nextEmail) {
+      throw new Error('Email address cannot be empty.');
+    }
+
+    if (nextEmail !== currentEmail) {
+      const dup = this.db
+        .prepare('SELECT id FROM recipients WHERE list_id = ? AND email = ? AND id != ?')
+        .get(listId, nextEmail, recipientId);
+      if (dup) {
+        throw new Error(`"${nextEmail}" is already in this list.`);
+      }
+    }
+
+    const nextName =
+      patch.name !== undefined ? patch.name.trim() : String(row.name ?? '');
+    const valid = isValidEmail(nextEmail);
+    const vars = JSON.parse(String(row.variables_json || '{}')) as Record<string, string>;
+    vars.email = nextEmail;
+    if (nextName) vars.name = nextName;
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          'UPDATE recipients SET email = ?, name = ?, variables_json = ?, is_valid = ? WHERE id = ? AND list_id = ?'
+        )
+        .run(nextEmail, nextName, JSON.stringify(vars), valid ? 1 : 0, recipientId, listId);
+
+      // Keep draft or scheduled campaigns referencing this recipient synced
+      const affectedCampaigns = this.db
+        .prepare(
+          "SELECT id FROM campaigns WHERE list_id = ? AND status IN ('draft', 'scheduled')"
+        )
+        .all(listId) as Array<{ id: number }>;
+
+      if (affectedCampaigns.length > 0) {
+        const suppressed = this.isSuppressed(nextEmail);
+        const jobStatus = !valid || suppressed ? 'skipped' : 'pending';
+        const errMsg = !valid
+          ? 'Invalid email format'
+          : suppressed
+            ? 'In suppression / unsubscribe list'
+            : null;
+
+        for (const c of affectedCampaigns) {
+          this.db
+            .prepare(
+              `UPDATE campaign_jobs
+               SET recipient_email = ?, variables_json = ?, status = ?, error_message = ?
+               WHERE campaign_id = ? AND recipient_id = ? AND status IN ('pending', 'skipped')`
+            )
+            .run(nextEmail, JSON.stringify(vars), jobStatus, errMsg, c.id, recipientId);
+          this.recomputeCampaignProgress(c.id);
+        }
+      }
+
+      const list = this.recomputeRecipientListCounts(listId);
+      this.db.exec('COMMIT');
+
+      const suppressed = this.isSuppressed(nextEmail);
+      return {
+        list: list!,
+        recipient: {
+          id: recipientId,
+          email: nextEmail,
+          name: nextName,
+          variables: vars,
+          isValid: valid,
+          isSuppressed: suppressed,
+        },
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public deleteRecipient(
+    listId: number,
+    recipientId: number
+  ): { list: RecipientListSummary } | null {
+    const existing = this.db
+      .prepare('SELECT id FROM recipients WHERE id = ? AND list_id = ?')
+      .get(recipientId, listId);
+    if (!existing) return null;
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare('DELETE FROM recipients WHERE id = ? AND list_id = ?')
+        .run(recipientId, listId);
+
+      const affectedCampaigns = this.db
+        .prepare(
+          "SELECT id FROM campaigns WHERE list_id = ? AND status IN ('draft', 'scheduled')"
+        )
+        .all(listId) as Array<{ id: number }>;
+
+      for (const c of affectedCampaigns) {
+        this.db
+          .prepare(
+            "DELETE FROM campaign_jobs WHERE campaign_id = ? AND recipient_id = ? AND status IN ('pending', 'skipped')"
+          )
+          .run(c.id, recipientId);
+        this.recomputeCampaignProgress(c.id);
+      }
+
+      const list = this.recomputeRecipientListCounts(listId);
+      this.db.exec('COMMIT');
+      return { list: list! };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   public deleteRecipientList(id: number): boolean {

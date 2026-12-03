@@ -7,6 +7,53 @@ export function isValidEmail(email: string): boolean {
   return EMAIL_REGEX.test(email.trim());
 }
 
+/**
+ * Cleans common PDF-to-Excel OCR spacing and punctuation issues inside email cells
+ * without guessing ambiguous spaces inside local parts (except wrapped newlines / dot spacing).
+ */
+export function sanitizeOcrEmail(raw: string): string {
+  let val = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+
+  if (!val) return '';
+
+  const angleMatch = val.match(/<([^<>]+@[^<>]+)>/);
+  if (angleMatch) {
+    val = angleMatch[1].trim();
+  }
+
+  val = val.replace(/[,;.]+$/, '').trim();
+  if (isValidEmail(val)) return val;
+
+  // Handle cells like "Email: principal@school.com" (requires explicit ':' label so spaces inside local-part are never truncated)
+  const labeledMatch = val.match(
+    /^[^@\r\n]*:\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})$/
+  );
+  if (labeledMatch) {
+    return labeledMatch[1];
+  }
+
+  // Only normalize spacing around @, dots, newlines, and domain when there is a single '@'
+  const atParts = val.split('@');
+  if (atParts.length === 2) {
+    const cleanLocal = atParts[0]
+      .replace(/[\r\n]+/g, '')
+      .replace(/\s*\.\s*/g, '.')
+      .trim();
+    const cleanDomain = atParts[1]
+      .replace(/\s+/g, '')
+      .replace(/[,;.]+$/, '')
+      .trim();
+    return `${cleanLocal}@${cleanDomain}`;
+  }
+
+  return val;
+}
+
 function normalizeColumnKey(raw: string): string {
   return raw
     .trim()
@@ -287,7 +334,7 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
   let validCount = 0;
 
   for (const record of rawRecords) {
-    const rawEmail = (record[emailCol] ?? '').trim();
+    const rawEmail = sanitizeOcrEmail(record[emailCol] ?? '');
     if (!rawEmail) continue;
 
     const normalizedEmail = rawEmail.toLowerCase();

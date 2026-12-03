@@ -651,3 +651,91 @@ test('generates variant pool via API, enforces approved variants on launch, and 
     fs.rmSync(tmpModels, { recursive: true, force: true });
   }
 });
+
+test('edits and deletes individual recipient rows inside saved lists and updates draft campaigns', async () => {
+  const db = new AppDatabase(':memory:');
+  const transport = new MockTransport();
+  const worker = new CampaignWorker(db, transport, undefined, 60000);
+  const app = createApp({ db, transport, worker, port: 3000 });
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const fd = new FormData();
+    fd.append('listName', 'OCR Schools');
+    fd.append(
+      'rawText',
+      'School,Email\nGood School,good@school.com\nSpace School,bad name@school.com\nJunk Row,not-available'
+    );
+    fd.append('filename', 'schools.csv');
+    const imp = await fetch(`${baseUrl}/api/lists/import`, {
+      method: 'POST',
+      body: fd,
+    }).then((r) => r.json());
+    assert.equal(imp.list.totalCount, 3);
+    assert.equal(imp.list.validCount, 1);
+
+    // Create draft campaign linked to this list
+    const camp = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'School Draft',
+        listId: imp.list.id,
+        subjectTemplate: 'Hello',
+        bodyTextTemplate: 'Hi!',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'none',
+        protectedTokens: [],
+        senderIds: [],
+        includeUnsubscribe: false,
+        startImmediately: false,
+      }),
+    }).then((r) => r.json());
+    assert.equal(camp.pendingCount, 1);
+    assert.equal(camp.skippedCount, 2);
+
+    // Fetch recipients, fix the OCR typo row, and delete the non-email junk row
+    const loaded = await fetch(`${baseUrl}/api/lists/${imp.list.id}/recipients`).then((r) =>
+      r.json()
+    );
+    const badRow = loaded.recipients.find((r: { email: string }) => r.email.includes('bad name'));
+    const junkRow = loaded.recipients.find((r: { email: string }) => r.email === 'not-available');
+
+    const edited = await fetch(
+      `${baseUrl}/api/lists/${imp.list.id}/recipients/${badRow.id}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'fixed.name@school.com' }),
+      }
+    ).then((r) => r.json());
+    assert.equal(edited.recipient.isValid, true);
+    assert.equal(edited.list.validCount, 2);
+
+    const removed = await fetch(
+      `${baseUrl}/api/lists/${imp.list.id}/recipients/${junkRow.id}`,
+      { method: 'DELETE' }
+    ).then((r) => r.json());
+    assert.equal(removed.list.totalCount, 2);
+    assert.equal(removed.list.validCount, 2);
+
+    // Draft campaign automatically synced to 2 pending, 0 skipped!
+    const refreshedCamp = await fetch(`${baseUrl}/api/campaigns/${camp.id}`).then((r) =>
+      r.json()
+    );
+    assert.equal(refreshedCamp.totalJobs, 2);
+    assert.equal(refreshedCamp.pendingCount, 2);
+    assert.equal(refreshedCamp.skippedCount, 0);
+  } finally {
+    worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});

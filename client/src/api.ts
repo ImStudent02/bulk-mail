@@ -145,9 +145,28 @@ export const api = {
 
   // Lists
   listRecipientLists: () => apiFetch<RecipientListSummary[]>('/api/lists'),
-  getListRecipients: (id: number) =>
+  getListRecipients: (id: number, limit = 2000) =>
     apiFetch<{ list: RecipientListSummary; recipients: RecipientRow[] }>(
-      `/api/lists/${id}/recipients`
+      `/api/lists/${id}/recipients?limit=${limit}`
+    ),
+  updateListRecipient: (
+    listId: number,
+    recipientId: number,
+    input: { email?: string; name?: string }
+  ) =>
+    apiFetch<{ list: RecipientListSummary; recipient: RecipientRow }>(
+      `/api/lists/${listId}/recipients/${recipientId}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      }
+    ),
+  deleteListRecipient: (listId: number, recipientId: number) =>
+    apiFetch<{ list: RecipientListSummary }>(
+      `/api/lists/${listId}/recipients/${recipientId}`,
+      {
+        method: 'DELETE',
+      }
     ),
   previewList: (formData: FormData) =>
     apiFetch<ParsedListPreview>('/api/lists/preview', {

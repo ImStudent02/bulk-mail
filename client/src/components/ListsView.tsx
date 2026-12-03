@@ -1,9 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Ban,
+  Check,
+  Edit3,
   Eye,
   FileSpreadsheet,
   Plus,
+  Search,
   Trash2,
   Upload,
   Users,
@@ -45,6 +49,11 @@ export const ListsView: React.FC<ListsViewProps> = ({
     list: RecipientListSummary;
     recipients: RecipientRow[];
   } | null>(null);
+  const [inspectFilter, setInspectFilter] = useState<'all' | 'valid' | 'invalid'>('all');
+  const [inspectQuery, setInspectQuery] = useState('');
+  const [editingRecipientId, setEditingRecipientId] = useState<number | null>(null);
+  const [editingEmailValue, setEditingEmailValue] = useState('');
+  const [savingRecipient, setSavingRecipient] = useState(false);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
   const [newSuppressReason, setNewSuppressReason] = useState('manual');
@@ -141,12 +150,89 @@ export const ListsView: React.FC<ListsViewProps> = ({
     }
   };
 
-  const handleInspect = async (id: number) => {
+  const handleInspect = async (
+    id: number,
+    initialFilter: 'all' | 'valid' | 'invalid' = 'all'
+  ) => {
     try {
-      const res = await api.getListRecipients(id);
+      const res = await api.getListRecipients(id, 5000);
+      setInspectFilter(initialFilter);
+      setInspectQuery('');
+      setEditingRecipientId(null);
       setInspectingList(res);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to load list', 'error');
+    }
+  };
+
+  const inspectCounts = useMemo(() => {
+    const list = inspectingList?.recipients ?? [];
+    const valid = list.filter((r) => r.isValid).length;
+    const invalid = list.length - valid;
+    return { all: list.length, valid, invalid };
+  }, [inspectingList]);
+
+  const filteredInspectRecipients = useMemo(() => {
+    const rows = inspectingList?.recipients ?? [];
+    const q = inspectQuery.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (inspectFilter === 'valid' && !r.isValid) return false;
+      if (inspectFilter === 'invalid' && r.isValid) return false;
+      if (q) {
+        const hay = `${r.email} ${r.name} ${r.variables?.school ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [inspectingList, inspectFilter, inspectQuery]);
+
+  const handleSaveRecipientEdit = async (recipientId: number) => {
+    if (!inspectingList) return;
+    setSavingRecipient(true);
+    try {
+      const res = await api.updateListRecipient(inspectingList.list.id, recipientId, {
+        email: editingEmailValue,
+      });
+      setInspectingList((prev) =>
+        prev
+          ? {
+              list: res.list,
+              recipients: prev.recipients.map((r) =>
+                r.id === recipientId ? res.recipient : r
+              ),
+            }
+          : null
+      );
+      setEditingRecipientId(null);
+      await onRefresh();
+      onToast(
+        res.recipient.isValid
+          ? `Fixed to ${res.recipient.email} (valid).`
+          : `Saved "${res.recipient.email}" (still not valid format).`,
+        res.recipient.isValid ? 'success' : 'error'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Update failed', 'error');
+    } finally {
+      setSavingRecipient(false);
+    }
+  };
+
+  const handleDeleteRecipientRow = async (recipientId: number) => {
+    if (!inspectingList) return;
+    try {
+      const res = await api.deleteListRecipient(inspectingList.list.id, recipientId);
+      setInspectingList((prev) =>
+        prev
+          ? {
+              list: res.list,
+              recipients: prev.recipients.filter((r) => r.id !== recipientId),
+            }
+          : null
+      );
+      await onRefresh();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Delete failed', 'error');
     }
   };
 
@@ -456,10 +542,20 @@ export const ListsView: React.FC<ListsViewProps> = ({
                           </div>
                         )}
                       </div>
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {list.totalCount > list.validCount && (
+                          <button
+                            type="button"
+                            onClick={() => void handleInspect(list.id, 'invalid')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                            Fix {list.totalCount - list.validCount} invalid
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => handleInspect(list.id)}
+                          onClick={() => void handleInspect(list.id, 'all')}
                           className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                         >
                           <Eye className="inline h-3.5 w-3.5" /> View
@@ -549,15 +645,16 @@ export const ListsView: React.FC<ListsViewProps> = ({
         </div>
       )}
 
-      {/* Inspect Modal */}
+      {/* Inspect & Fix Modal */}
       {inspectingList && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center sm:p-4">
-          <div className="max-h-[85vh] w-full overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-w-2xl sm:rounded-2xl">
+          <div className="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-w-3xl sm:rounded-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
               <div>
                 <h3 className="font-bold text-slate-900">{inspectingList.list.name}</h3>
                 <p className="text-xs text-slate-500">
-                  Showing up to 150 recipients ({inspectingList.list.totalCount} total)
+                  {inspectingList.list.validCount} valid of {inspectingList.list.totalCount}{' '}
+                  saved rows — edit OCR typos or remove bad rows inline
                 </p>
               </div>
               <button
@@ -568,31 +665,170 @@ export const ListsView: React.FC<ListsViewProps> = ({
                 <X className="h-5 w-5" />
               </button>
             </div>
-            <div className="max-h-[65vh] overflow-auto">
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-2.5">
+              <div className="inline-flex rounded-lg bg-slate-200/70 p-0.5 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setInspectFilter('all')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    inspectFilter === 'all'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All ({inspectCounts.all})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectFilter('valid')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    inspectFilter === 'valid'
+                      ? 'bg-white text-emerald-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Valid ({inspectCounts.valid})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectFilter('invalid')}
+                  className={`rounded-md px-2.5 py-1 transition ${
+                    inspectFilter === 'invalid'
+                      ? 'bg-white text-rose-700 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Invalid ({inspectCounts.invalid})
+                </button>
+              </div>
+
+              <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Search email or school..."
+                  value={inspectQuery}
+                  onChange={(e) => setInspectQuery(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto">
               <table className="min-w-full divide-y divide-slate-100 text-xs sm:text-sm">
                 <thead className="sticky top-0 bg-slate-50 text-left text-slate-600">
                   <tr>
                     <th className="px-4 py-2.5">Email</th>
-                    <th className="px-4 py-2.5">Name</th>
+                    <th className="px-4 py-2.5">Name / School</th>
                     <th className="px-4 py-2.5">Status</th>
+                    <th className="px-4 py-2.5 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {inspectingList.recipients.map((r, i) => (
-                    <tr key={`${r.email}-${i}`}>
-                      <td className="px-4 py-2 font-medium text-slate-800">{r.email}</td>
-                      <td className="px-4 py-2 text-slate-600">{r.name || '—'}</td>
-                      <td className="px-4 py-2">
-                        {!r.isValid ? (
-                          <span className="text-rose-600">Invalid</span>
-                        ) : r.isSuppressed ? (
-                          <span className="text-amber-700">Suppressed</span>
-                        ) : (
-                          <span className="text-emerald-700">Valid</span>
-                        )}
+                  {filteredInspectRecipients.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="px-4 py-8 text-center text-xs text-slate-500"
+                      >
+                        No matching recipients in this view.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredInspectRecipients.map((r, i) => {
+                      const isEditing = r.id !== undefined && editingRecipientId === r.id;
+                      const secondaryLabel =
+                        r.name || r.variables?.school || r.variables?.School || '—';
+                      return (
+                        <tr key={`${r.id ?? r.email}-${i}`}>
+                          <td className="px-4 py-2 font-medium text-slate-800">
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={editingEmailValue}
+                                onChange={(e) => setEditingEmailValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && r.id) {
+                                    void handleSaveRecipientEdit(r.id);
+                                  } else if (e.key === 'Escape') {
+                                    setEditingRecipientId(null);
+                                  }
+                                }}
+                                className="w-full min-w-[200px] rounded-lg border border-indigo-400 px-2.5 py-1 text-xs font-medium focus:outline-none"
+                              />
+                            ) : (
+                              r.email
+                            )}
+                          </td>
+                          <td className="max-w-[200px] truncate px-4 py-2 text-xs text-slate-600">
+                            {secondaryLabel}
+                          </td>
+                          <td className="px-4 py-2 text-xs">
+                            {!r.isValid ? (
+                              <span className="font-semibold text-rose-600">Invalid</span>
+                            ) : r.isSuppressed ? (
+                              <span className="font-semibold text-amber-700">
+                                Suppressed
+                              </span>
+                            ) : (
+                              <span className="font-semibold text-emerald-700">Valid</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-2 text-right">
+                            {r.id !== undefined && (
+                              <div className="inline-flex items-center gap-1">
+                                {isEditing ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={savingRecipient}
+                                      onClick={() => void handleSaveRecipientEdit(r.id!)}
+                                      title="Save email"
+                                      className="rounded-lg bg-emerald-600 p-1 text-white hover:bg-emerald-700"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingRecipientId(null)}
+                                      title="Cancel"
+                                      className="rounded-lg border border-slate-200 p-1 text-slate-600 hover:bg-slate-100"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setEditingRecipientId(r.id!);
+                                        setEditingEmailValue(r.email);
+                                      }}
+                                      title="Edit email"
+                                      className="rounded-lg p-1 text-indigo-600 hover:bg-indigo-50"
+                                    >
+                                      <Edit3 className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteRecipientRow(r.id!)}
+                                      title="Delete row"
+                                      className="rounded-lg p-1 text-rose-600 hover:bg-rose-50"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>

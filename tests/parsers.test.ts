@@ -67,6 +67,39 @@ test('skips merged title banner rows above Excel header row automatically', () =
   assert.equal(res.rows[1].email, '365adarsh@gmail.com');
 });
 
+test('auto-cleans safe PDF-to-Excel OCR spacing in emails while keeping true invalids flagged', () => {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['School', 'Email'],
+    ['School 1', 'bansidharvidhyalay.junagadh@gm ail.com'],
+    ['School 2', 'contact . desk @ yahoo. co. in,'],
+    ['School 3', 'wrapped\nline@gmail.com'],
+    ['School 4', 'Email: office@school.org'],
+    ['School 5', 'needs manual fix@gmail.com'],
+    ['School 6', '-'],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, 'OCR');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+  const res = parseRecipientListInput({
+    buffer: buf,
+    filename: 'ocr-schools.xlsx',
+  });
+
+  assert.equal(res.rows[0].email, 'bansidharvidhyalay.junagadh@gmail.com');
+  assert.equal(res.rows[0].isValid, true);
+  assert.equal(res.rows[1].email, 'contact.desk@yahoo.co.in');
+  assert.equal(res.rows[1].isValid, true);
+  assert.equal(res.rows[2].email, 'wrappedline@gmail.com');
+  assert.equal(res.rows[2].isValid, true);
+  assert.equal(res.rows[3].email, 'office@school.org');
+  assert.equal(res.rows[3].isValid, true);
+  assert.equal(res.rows[4].isValid, false);
+  assert.equal(res.rows[5].isValid, false);
+  assert.equal(res.preview.validCount, 4);
+  assert.equal(res.preview.totalRows, 6);
+});
+
 test('parses headerless txt list and Name <email> lines', () => {
   const res = parseRecipientListInput({
     rawText: 'first@example.com\nJane Doe <jane@example.org>',

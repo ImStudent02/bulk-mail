@@ -467,8 +467,47 @@ export function createApp(deps: AppDependencies): Express {
       res.status(404).json({ error: 'List not found' });
       return;
     }
-    const limit = Math.min(500, Math.max(10, Number(req.query.limit) || 150));
+    const limit = Math.min(10000, Math.max(10, Number(req.query.limit) || 2000));
     res.json({ list, recipients: db.getRecipientsByList(id, limit) });
+  });
+
+  app.put('/api/lists/:listId/recipients/:recipientId', (req, res) => {
+    const listId = parseIdParam(req.params.listId);
+    const recipientId = parseIdParam(req.params.recipientId);
+    if (!listId || !recipientId) {
+      res.status(400).json({ error: 'Invalid list or recipient ID' });
+      return;
+    }
+    try {
+      const email =
+        typeof req.body?.email === 'string' ? req.body.email : undefined;
+      const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+      const updated = db.updateRecipient(listId, recipientId, { email, name });
+      if (!updated) {
+        res.status(404).json({ error: 'Recipient not found' });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update recipient',
+      });
+    }
+  });
+
+  app.delete('/api/lists/:listId/recipients/:recipientId', (req, res) => {
+    const listId = parseIdParam(req.params.listId);
+    const recipientId = parseIdParam(req.params.recipientId);
+    if (!listId || !recipientId) {
+      res.status(400).json({ error: 'Invalid list or recipient ID' });
+      return;
+    }
+    const deleted = db.deleteRecipient(listId, recipientId);
+    if (!deleted) {
+      res.status(404).json({ error: 'Recipient not found' });
+      return;
+    }
+    res.json(deleted);
   });
 
   app.post('/api/lists/preview', upload.single('file'), (req, res) => {
