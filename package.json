@@ -10,6 +10,7 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build:client": "vite build",
     "build:exe": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /out:BulkMailStudio.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll launcher\\BulkMailStudio.cs",
+    "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\build-release.ps1",
     "build": "npm run build:server && npm run build:client",
     "start": "node dist/server/index.js",
     "test": "tsx --test tests/*.test.ts",

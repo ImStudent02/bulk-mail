@@ -14,6 +14,8 @@ namespace BulkMailLauncher
     static class Program
     {
         private const int DefaultPort = 3000;
+        private static int _port = DefaultPort;
+        private static bool _iniOpenBrowser = true;
         private static Process _serverProcess;
         private static NotifyIcon _trayIcon;
         private static string _appDir;
@@ -25,18 +27,43 @@ namespace BulkMailLauncher
         [STAThread]
         static void Main(string[] args)
         {
-            bool openBrowser = Array.IndexOf(args, "--no-browser") < 0;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
             _appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            LoadIniSettings();
+
+            if (Array.IndexOf(args, "--install-shortcuts") >= 0)
+            {
+                string desktopLink = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    "BulkMail Studio.lnk"
+                );
+                CreateShortcut(desktopLink, Application.ExecutablePath, "", _appDir, "Launch BulkMail Studio Web App");
+                CreateShortcut(GetStartupShortcutPath(), Application.ExecutablePath, "--no-browser", _appDir, "Start BulkMail Studio background server in tray");
+                return;
+            }
+            if (Array.IndexOf(args, "--remove-shortcuts") >= 0)
+            {
+                string desktopLink = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    "BulkMail Studio.lnk"
+                );
+                if (File.Exists(desktopLink)) File.Delete(desktopLink);
+                string startupLink = GetStartupShortcutPath();
+                if (File.Exists(startupLink)) File.Delete(startupLink);
+                return;
+            }
+
+            bool openBrowser = _iniOpenBrowser && Array.IndexOf(args, "--no-browser") < 0;
+
             string dataDir = Path.Combine(_appDir, "data");
             Directory.CreateDirectory(dataDir);
             _logPath = Path.Combine(dataDir, "server.log");
 
-            if (IsPortOpen("127.0.0.1", DefaultPort))
+            if (IsPortOpen("127.0.0.1", _port))
             {
-                if (openBrowser) OpenUrl("http://localhost:" + DefaultPort);
+                if (openBrowser) OpenUrl("http://localhost:" + _port);
                 return;
             }
 
@@ -77,9 +104,9 @@ namespace BulkMailLauncher
                 {
                     for (int i = 0; i < 30; i++)
                     {
-                        if (IsPortOpen("127.0.0.1", DefaultPort))
+                        if (IsPortOpen("127.0.0.1", _port))
                         {
-                            OpenUrl("http://localhost:" + DefaultPort);
+                            OpenUrl("http://localhost:" + _port);
                             return;
                         }
                         Thread.Sleep(250);
@@ -93,25 +120,136 @@ namespace BulkMailLauncher
             Application.Run();
         }
 
+        private static void LoadIniSettings()
+        {
+            try
+            {
+                string iniPath = Path.Combine(_appDir, "BulkMailStudio.ini");
+                if (!File.Exists(iniPath)) return;
+                foreach (string rawLine in File.ReadAllLines(iniPath))
+                {
+                    string line = rawLine.Trim();
+                    if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";") || line.StartsWith("["))
+                    {
+                        continue;
+                    }
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string key = line.Substring(0, eq).Trim().ToLowerInvariant();
+                    string val = line.Substring(eq + 1).Trim();
+                    if (key == "port")
+                    {
+                        int parsed;
+                        if (int.TryParse(val, out parsed) && parsed >= 1024 && parsed <= 65535)
+                        {
+                            _port = parsed;
+                        }
+                    }
+                    else if (key == "openbrowser")
+                    {
+                        _iniOpenBrowser = !(val.Equals("false", StringComparison.OrdinalIgnoreCase) || val == "0");
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed INI settings and keep defaults
+            }
+        }
+
+        private static string GetStartupShortcutPath()
+        {
+            string startupDir = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            return Path.Combine(startupDir, "BulkMail Studio Background.lnk");
+        }
+
+        private static void CreateShortcut(string shortcutPath, string targetPath, string arguments, string workingDir, string description)
+        {
+            string exeDir = Path.GetDirectoryName(shortcutPath);
+            if (!string.IsNullOrEmpty(exeDir)) Directory.CreateDirectory(exeDir);
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(shellType);
+            object sc = shellType.InvokeMember(
+                "CreateShortcut",
+                System.Reflection.BindingFlags.InvokeMethod,
+                null,
+                shell,
+                new object[] { shortcutPath }
+            );
+            Type scType = sc.GetType();
+            scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetPath });
+            scType.InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { arguments ?? "" });
+            scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { workingDir });
+            scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { targetPath + ",0" });
+            scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { description ?? "" });
+            scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+        }
+
+        private static void ToggleStartupShortcut(MenuItem item)
+        {
+            string shortcutPath = GetStartupShortcutPath();
+            try
+            {
+                if (File.Exists(shortcutPath))
+                {
+                    File.Delete(shortcutPath);
+                    item.Checked = false;
+                    _trayIcon.ShowBalloonTip(
+                        2500,
+                        "BulkMail Studio",
+                        "Removed auto-start shortcut from Windows Startup.",
+                        ToolTipIcon.Info
+                    );
+                }
+                else
+                {
+                    CreateShortcut(
+                        shortcutPath,
+                        Application.ExecutablePath,
+                        "--no-browser",
+                        _appDir,
+                        "Start BulkMail Studio background server in tray"
+                    );
+
+                    item.Checked = true;
+                    _trayIcon.ShowBalloonTip(
+                        2500,
+                        "BulkMail Studio",
+                        "Added Windows Startup shortcut (starts silently in tray on login).",
+                        ToolTipIcon.Info
+                    );
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Could not update Startup shortcut:\n" + ex.Message,
+                    "BulkMail Studio",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning
+                );
+            }
+        }
+
         private static void BuildTrayIcon()
         {
             ContextMenu menu = new ContextMenu();
 
-            MenuItem titleItem = new MenuItem("BulkMail Studio (Port " + DefaultPort + ")");
+            MenuItem titleItem = new MenuItem("BulkMail Studio (Port " + _port + ")");
             titleItem.Enabled = false;
             menu.MenuItems.Add(titleItem);
             menu.MenuItems.Add("-");
 
             MenuItem openItem = new MenuItem("Open Web UI", delegate
             {
-                OpenUrl("http://localhost:" + DefaultPort);
+                OpenUrl("http://localhost:" + _port);
             });
             openItem.DefaultItem = true;
             menu.MenuItems.Add(openItem);
 
             menu.MenuItems.Add("Copy Mobile LAN URL", delegate
             {
-                string lan = GetPrimaryLanUrl(DefaultPort);
+                string lan = GetPrimaryLanUrl(_port);
                 Clipboard.SetText(lan);
                 _trayIcon.ShowBalloonTip(
                     2500,
@@ -130,6 +268,11 @@ namespace BulkMailLauncher
                 Process.Start("notepad.exe", "\"" + _logPath + "\"");
             });
 
+            MenuItem startupItem = new MenuItem("Start on Windows Login");
+            startupItem.Checked = File.Exists(GetStartupShortcutPath());
+            startupItem.Click += delegate { ToggleStartupShortcut(startupItem); };
+            menu.MenuItems.Add(startupItem);
+
             menu.MenuItems.Add("-");
             menu.MenuItems.Add("Restart Server", delegate
             {
@@ -142,7 +285,7 @@ namespace BulkMailLauncher
                     _trayIcon.ShowBalloonTip(
                         2000,
                         "BulkMail Studio",
-                        "Server restarted on port " + DefaultPort,
+                        "Server restarted on port " + _port,
                         ToolTipIcon.Info
                     );
                 }
@@ -158,14 +301,14 @@ namespace BulkMailLauncher
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = CreateEnvelopeIcon();
-            _trayIcon.Text = "BulkMail Studio — Running on :" + DefaultPort;
+            _trayIcon.Text = "BulkMail Studio — Running on :" + _port;
             _trayIcon.ContextMenu = menu;
             _trayIcon.Visible = true;
-            _trayIcon.DoubleClick += delegate { OpenUrl("http://localhost:" + DefaultPort); };
+            _trayIcon.DoubleClick += delegate { OpenUrl("http://localhost:" + _port); };
             _trayIcon.ShowBalloonTip(
                 2500,
                 "BulkMail Studio Running",
-                "Right-click the tray icon to copy Mobile LAN URL or stop the service.",
+                "Right-click the tray icon to copy Mobile LAN URL, toggle auto-start, or stop.",
                 ToolTipIcon.Info
             );
         }
@@ -211,6 +354,7 @@ namespace BulkMailLauncher
             psi.CreateNoWindow = true;
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
+            psi.EnvironmentVariables["PORT"] = _port.ToString();
 
             _serverProcess = new Process();
             _serverProcess.StartInfo = psi;

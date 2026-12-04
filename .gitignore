@@ -25,3 +25,4 @@ ai-models/
 .DS_Store
 Thumbs.db
 BulkMailStudio.exe
+release/
