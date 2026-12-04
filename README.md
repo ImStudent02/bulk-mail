@@ -13,6 +13,26 @@ Free, LAN-ready bulk email sender with a Desktop & Mobile web UI, multi-sender S
   - `OpenAI-Compatible`: Plug in Groq, Google Gemini, LM Studio, or any compatible endpoint
 - **SQLite Storage & Persistent Queue**: Uses Node.js built-in `node:sqlite` (zero external DB setup required).
 
+## Requirements & Tech Stack
+
+### For End Users (Using `BulkMailStudio-Setup.exe` / Portable ZIP)
+- **OS**: Windows 10 or Windows 11 (64-bit / x64) with built-in `.NET Framework 4.x`
+- **No Node.js / Terminal Required**: The installer and portable ZIP bundle `node.exe` and production dependencies
+- **Browser**: Any modern desktop or mobile browser (Chrome, Edge, Firefox, Safari on LAN)
+- **Email Account**: At least one SMTP sender account (e.g., Gmail App Password, Outlook, Zoho, Brevo, Mailjet, or Custom SMTP; IMAP optional for bounce/reply sync)
+- **AI Rewriting (Optional)**: Only needed if enabling AI variants — works without any AI setup using `None` or built-in `Spintax`; otherwise plug in [Ollama](https://ollama.com/), an OpenAI-compatible API endpoint/key, or a local `llama-server` + `.gguf` model in `ai-models/`
+
+### For Developers (Running or Building from Source)
+- **Node.js v22.5+** (recommended **v24 / v26 LTS+**; required for built-in `node:sqlite` / `DatabaseSync`) + **npm**
+- **Git** (optional, for cloning/updating)
+- **Windows .NET Framework 4.x** (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` + PowerShell) if compiling `BulkMailStudio.exe` or `BulkMailStudio-Setup.exe`
+
+### Tools & Technologies Used
+- **Backend**: Node.js (`node:sqlite`, `node:http`), TypeScript, Express, Multer, CORS (`tsx` for dev watch & test runner)
+- **Frontend**: React 19, Vite 6, Tailwind CSS 4, Lucide React
+- **Mail & Parsing**: Nodemailer (SMTP), ImapFlow (IMAP), SheetJS `xlsx` (Excel/CSV/TXT), Mammoth (`.docx`), Marked (Markdown), `sanitize-html`, `qrcode`
+- **Windows Packaging**: C# WinForms tray app & self-extracting installer (`csc.exe`, `System.IO.Compression`, `WScript.Shell` COM shortcuts)
+
 ## Quick Start
 
 ```bash
