@@ -228,9 +228,14 @@ namespace BulkMailInstaller
                             continue;
                         }
 
-                        // Preserve user config and database on upgrades
+                        // Preserve user config and database on upgrades, while migrating legacy Port=3000 template to 45730
                         if (relPath.Equals("BulkMailStudio.ini", StringComparison.OrdinalIgnoreCase) && File.Exists(destPath))
                         {
+                            string existingIni = File.ReadAllText(destPath);
+                            if (existingIni.Contains("Port=3000") && existingIni.Length < 120)
+                            {
+                                File.WriteAllText(destPath, existingIni.Replace("Port=3000", "Port=45730"));
+                            }
                             continue;
                         }
 

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
@@ -13,13 +14,14 @@ namespace BulkMailLauncher
 {
     static class Program
     {
-        private const int DefaultPort = 3000;
+        private const int DefaultPort = 45730;
         private static int _port = DefaultPort;
         private static bool _iniOpenBrowser = true;
         private static Process _serverProcess;
         private static NotifyIcon _trayIcon;
         private static string _appDir;
         private static string _logPath;
+        private static string _runtimePortPath;
         private static StreamWriter _logWriter;
         private static readonly object _logLock = new object();
         private static volatile bool _stopping = false;
@@ -60,66 +62,43 @@ namespace BulkMailLauncher
             string dataDir = Path.Combine(_appDir, "data");
             Directory.CreateDirectory(dataDir);
             _logPath = Path.Combine(dataDir, "server.log");
+            _runtimePortPath = Path.Combine(dataDir, "runtime-port.txt");
 
             bool createdNewMutex = false;
             using (Mutex trayMutex = new Mutex(true, "Local\\BulkMailStudio_TrayInstance", out createdNewMutex))
             {
                 if (!createdNewMutex)
                 {
-                    if (openBrowser) OpenUrl("http://localhost:" + _port);
+                    int runningPort = ReadRuntimePort(_port);
+                    if (openBrowser) OpenUrl("http://localhost:" + runningPort);
                     return;
                 }
 
-                if (IsPortOpen("127.0.0.1", _port))
+                if (!IsPortFreeAndBindable(_port))
                 {
-                    if (openBrowser)
+                    int startSearch = (_port >= 3000 && _port < 3100) ? DefaultPort : (_port + 1);
+                    int freePort = FindFreePort(startSearch);
+                    if (freePort < 0)
                     {
-                        DialogResult choice = MessageBox.Show(
-                            "Port " + _port + " is already in use (for example by an open terminal server).\n\n" +
-                            "YES = Stop the existing server on port " + _port + " and start the BulkMail tray app\n" +
-                            "NO = Start BulkMail tray app on the next free port\n" +
-                            "Cancel = Open existing http://localhost:" + _port,
-                            "BulkMail Studio — Port " + _port + " Busy",
-                            MessageBoxButtons.YesNoCancel,
-                            MessageBoxIcon.Question
-                        );
-                        if (choice == DialogResult.Yes)
-                        {
-                            StopPortOwner(_port);
-                            if (IsPortOpen("127.0.0.1", _port))
-                            {
-                                MessageBox.Show(
-                                    "Could not stop the process on port " + _port + ".\nClose your terminal server manually or choose a different port in BulkMailStudio.ini.",
-                                    "BulkMail Studio",
-                                    MessageBoxButtons.OK,
-                                    MessageBoxIcon.Warning
-                                );
-                                return;
-                            }
-                        }
-                        else if (choice == DialogResult.No)
-                        {
-                            int freePort = FindFreePort(_port + 1);
-                            if (freePort < 0)
-                            {
-                                MessageBox.Show("No free port found nearby.", "BulkMail Studio", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                                return;
-                            }
-                            _port = freePort;
-                        }
-                        else
-                        {
-                            OpenUrl("http://localhost:" + _port);
-                            return;
-                        }
+                        freePort = FindFreePort(38420);
                     }
-                    else
+                    if (freePort < 0)
                     {
-                        int freePort = FindFreePort(_port + 1);
-                        if (freePort < 0) return;
-                        _port = freePort;
+                        if (openBrowser)
+                        {
+                            MessageBox.Show(
+                                "Could not find an available TCP port for BulkMail Studio.",
+                                "BulkMail Studio",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Error
+                            );
+                        }
+                        return;
                     }
+                    _port = freePort;
                 }
+
+                try { File.WriteAllText(_runtimePortPath, _port.ToString()); } catch { }
 
                 string nodeExe = FindNodeExecutable();
                 if (nodeExe == null)
@@ -170,7 +149,11 @@ namespace BulkMailLauncher
                     opener.Start();
                 }
 
-                Application.ApplicationExit += delegate { StopServer(); };
+                Application.ApplicationExit += delegate
+                {
+                    StopServer();
+                    try { if (File.Exists(_runtimePortPath)) File.Delete(_runtimePortPath); } catch { }
+                };
                 Application.Run();
                 GC.KeepAlive(trayMutex);
             }
@@ -578,38 +561,61 @@ namespace BulkMailLauncher
             return null;
         }
 
-        private static int FindFreePort(int startPort)
-        {
-            for (int p = startPort; p < startPort + 30 && p <= 65535; p++)
-            {
-                if (!IsPortOpen("127.0.0.1", p)) return p;
-            }
-            return -1;
-        }
-
-        private static void StopPortOwner(int port)
+        private static int ReadRuntimePort(int fallbackPort)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "powershell.exe";
-                psi.Arguments =
-                    "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" +
-                    "$pids = Get-NetTCPConnection -LocalPort " + port + " -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; " +
-                    "foreach ($id in $pids) { if ($id -gt 4) { taskkill /T /F /PID $id | Out-Null } }\"";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                Process p = Process.Start(psi);
-                if (p != null) p.WaitForExit(4000);
-                for (int i = 0; i < 10 && IsPortOpen("127.0.0.1", port); i++)
+                if (!string.IsNullOrEmpty(_runtimePortPath) && File.Exists(_runtimePortPath))
                 {
-                    Thread.Sleep(200);
+                    int parsed;
+                    if (int.TryParse(File.ReadAllText(_runtimePortPath).Trim(), out parsed) &&
+                        parsed >= 1024 && parsed <= 65535 &&
+                        IsPortOpen("127.0.0.1", parsed))
+                    {
+                        return parsed;
+                    }
                 }
             }
             catch
             {
-                // Ignore errors while releasing port
+                // Ignore runtime port read failures
             }
+            return fallbackPort;
+        }
+
+        private static bool IsPortFreeAndBindable(int port)
+        {
+            if (port < 1024 || port > 49000) return false;
+            if (IsPortOpen("127.0.0.1", port)) return false;
+
+            TcpListener listener = null;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, port);
+                listener.Start();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (listener != null)
+                {
+                    try { listener.Stop(); } catch { }
+                }
+            }
+        }
+
+        private static int FindFreePort(int startPort)
+        {
+            int clampedStart = Math.Max(1024, Math.Min(49000, startPort));
+            for (int p = clampedStart; p <= Math.Min(49000, clampedStart + 100); p++)
+            {
+                if (IsPortFreeAndBindable(p)) return p;
+            }
+            return -1;
         }
 
         private static bool IsPortOpen(string host, int port)

@@ -27,6 +27,7 @@ if exist "BulkMailStudio.exe" (
 
 where node >nul 2>&1
 if %errorlevel%==0 (
+  if not defined PORT set "PORT=45730"
   node "dist\server\index.js"
 ) else (
   echo Node.js was not found. Please install Node.js LTS from https://nodejs.org/
