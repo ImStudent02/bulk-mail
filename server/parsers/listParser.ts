@@ -8,6 +8,68 @@ export function isValidEmail(email: string): boolean {
 }
 
 /**
+ * Strips phone numbers glued directly onto the start of an email local-part
+ * inside combined contact cells (e.g. "9427177118info@gacc.org.in" -> "info@gacc.org.in").
+ */
+function stripGluedPhonePrefix(email: string): string {
+  const atIndex = email.indexOf('@');
+  if (atIndex === -1) return email;
+  const local = email.slice(0, atIndex);
+  const domain = email.slice(atIndex + 1);
+  const cleanedLocal = local.replace(
+    /^(?:(?:\+?91)?[6-9]\d{9}|0\d{2,4}-?\d{6,8})([a-zA-Z][a-zA-Z0-9._%+-]*)$/,
+    '$1'
+  );
+  return `${cleanedLocal}@${domain}`;
+}
+
+/**
+ * Extracts and normalizes an embedded email address from combined address/contact text
+ * (e.g. "Govt. arts college ... 382130 9898284478 gacmandal@gmail.com"
+ * or "EllisBridge,Ahmedabad 9427177118info@gacc.org.in").
+ * Returns '' if no valid email is found.
+ */
+export function extractEmbeddedEmail(raw: string): string {
+  const normalized = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim();
+  if (!normalized) return '';
+
+  const direct = sanitizeOcrEmail(normalized);
+  if (isValidEmail(direct)) {
+    return stripGluedPhonePrefix(direct);
+  }
+
+  const tokenMatches = normalized.match(
+    /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+  );
+  if (tokenMatches) {
+    for (const token of tokenMatches) {
+      const cleaned = stripGluedPhonePrefix(token.replace(/[,;.]+$/, '').trim());
+      if (isValidEmail(cleaned)) {
+        return cleaned;
+      }
+    }
+  }
+
+  // Fallback for OCR spaces around '@' or inside domain (e.g. "gacmandal@gm ail.com")
+  const spacedMatch = normalized.match(
+    /([a-zA-Z0-9._%+-]+)\s*@\s*([a-zA-Z0-9-]{1,30}(?:\s*[.-]\s*[a-zA-Z0-9-]+|\s+[a-zA-Z0-9-]+){0,3}\.[a-zA-Z]{2,6})/
+  );
+  if (spacedMatch) {
+    const cleanDomain = spacedMatch[2].replace(/\s+/g, '').replace(/[,;.]+$/, '');
+    const candidate = stripGluedPhonePrefix(`${spacedMatch[1]}@${cleanDomain}`);
+    if (isValidEmail(candidate)) {
+      return candidate;
+    }
+  }
+
+  return '';
+}
+
+/**
  * Cleans common PDF-to-Excel OCR spacing and punctuation issues inside email cells
  * without guessing ambiguous spaces inside local parts (except wrapped newlines / dot spacing).
  */
@@ -153,7 +215,7 @@ function findHeaderRowIndex(matrix: unknown[][]): {
         score += 40;
       }
       if (
-        /^(sr\.?\s*no\.?|s\.?\s*no\.?|no\.?|id|name|school|company|organization|phone|mobile|contact|address|city|district|medium|type|status)$/i.test(
+        /^(sr\.?\s*no\.?|s\.?\s*no\.?|no\.?|id|name|school|institution|college|university|company|organization|phone|mobile|contact|address|address\s*&\s*contact|city|district|medium|type|aishe\s*code|status)$/i.test(
           cell
         )
       ) {
@@ -237,14 +299,23 @@ function detectEmailColumn(
   const partialHeader = columns.find((col) => /mail/i.test(col));
   if (partialHeader) return partialHeader;
 
-  // Score columns by valid email ratio in first 25 rows
+  // Score columns by standalone valid emails first, then embedded emails inside combined contact fields
   let bestCol = columns[0];
-  let bestScore = -1;
+  let bestScore = 0;
   const sample = rows.slice(0, 25);
   for (const col of columns) {
-    const hits = sample.filter((r) => isValidEmail(r[col] ?? '')).length;
-    if (hits > bestScore) {
-      bestScore = hits;
+    let score = 0;
+    for (const r of sample) {
+      const val = r[col] ?? '';
+      if (!val.trim()) continue;
+      if (isValidEmail(sanitizeOcrEmail(val))) {
+        score += 10;
+      } else if (extractEmbeddedEmail(val)) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
       bestCol = col;
     }
   }
@@ -258,7 +329,11 @@ function detectNameColumn(columns: string[], emailColumn: string): string {
   );
   if (exact) return exact;
   const partial = candidates.find((c) => /name|person|customer/i.test(c));
-  return partial ?? '';
+  if (partial) return partial;
+  const org = candidates.find((c) =>
+    /institution|college|school|organization|company|university/i.test(c)
+  );
+  return org ?? '';
 }
 
 export interface ParseListOptions {
@@ -333,8 +408,13 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
   let suppressedCount = 0;
   let validCount = 0;
 
+  const isStrictEmailCol = /mail/i.test(emailCol);
+
   for (const record of rawRecords) {
-    const rawEmail = sanitizeOcrEmail(record[emailCol] ?? '');
+    const cellValue = record[emailCol] ?? '';
+    const rawEmail = isStrictEmailCol
+      ? sanitizeOcrEmail(cellValue)
+      : extractEmbeddedEmail(cellValue) || sanitizeOcrEmail(cellValue);
     if (!rawEmail) continue;
 
     const normalizedEmail = rawEmail.toLowerCase();

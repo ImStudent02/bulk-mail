@@ -100,6 +100,77 @@ test('auto-cleans safe PDF-to-Excel OCR spacing in emails while keeping true inv
   assert.equal(res.preview.totalRows, 6);
 });
 
+test('extracts embedded emails and unglues concatenated phone numbers from combined Address & contact Excel cells', () => {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['Sr. no.', 'Institution', 'Address & contact', 'District', 'University', 'Type', 'AISHE code'],
+    [
+      1,
+      'Government Arts and Commerce College, Mandal',
+      'Govt. arts college, mandal, b/o, government higher secondary school building, rampura road, ta: mandal dist : ahmedabad- 382130 9898284478 gacmandal@gmail.com',
+      'Ahmedabad',
+      'Gujarat University, Ahmedabad',
+      'GOVT-Higher',
+      'C-53096',
+    ],
+    [
+      2,
+      'Government Law College, Maninagar',
+      'K K SHASTRI EDUCATIONAL CAMPUS, KHOKHRA, MANINAGAR (EAST),AHMEDABAD\n9426415129glcabd@gmail.com',
+      'Ahmedabad',
+      'Gujarat University, Ahmedabad',
+      'GOVT-Higher',
+      'C-6088',
+    ],
+    [
+      3,
+      'Gujarat Arts and Commerce College (Evening), Ellisbridge',
+      'EllisBridge,Ahmedabad 9427177118info@gacc.org.in',
+      'Ahmedabad',
+      'Gujarat University, Ahmedabad',
+      'GOVT-Higher',
+      'C-5857',
+    ],
+    [
+      4,
+      'Government Arts, Commerce and Science College, Nikol',
+      '',
+      'Ahmedabad',
+      'Gujarat University, Ahmedabad',
+      'GOVT-Higher',
+      '',
+    ],
+    [
+      5,
+      'Some OCR Broken Campus',
+      'Some Address 9898000000 office@gm ail.com',
+      'Ahmedabad',
+      'Gujarat University, Ahmedabad',
+      'GOVT-Higher',
+      'C-9999',
+    ],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Colleges');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+  const res = parseRecipientListInput({
+    buffer: buf,
+    filename: 'colleges-ahmedabad.xlsx',
+  });
+
+  assert.equal(res.preview.detectedEmailColumn, 'Address & contact');
+  assert.equal(res.preview.detectedNameColumn, 'Institution');
+  assert.equal(res.preview.totalRows, 4);
+  assert.equal(res.preview.validCount, 4);
+  assert.equal(res.rows[0].email, 'gacmandal@gmail.com');
+  assert.equal(res.rows[0].name, 'Government Arts and Commerce College, Mandal');
+  assert.equal(res.rows[0].variables.district, 'Ahmedabad');
+  assert.ok(res.rows[0].variables.address_contact.includes('9898284478'));
+  assert.equal(res.rows[1].email, 'glcabd@gmail.com');
+  assert.equal(res.rows[2].email, 'info@gacc.org.in');
+  assert.equal(res.rows[3].email, 'office@gmail.com');
+});
+
 test('parses headerless txt list and Name <email> lines', () => {
   const res = parseRecipientListInput({
     rawText: 'first@example.com\nJane Doe <jane@example.org>',
