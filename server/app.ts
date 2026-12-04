@@ -510,6 +510,51 @@ export function createApp(deps: AppDependencies): Express {
     res.json(deleted);
   });
 
+  app.post('/api/lists/:listId/recipients/bulk-delete', (req, res) => {
+    const listId = parseIdParam(req.params.listId);
+    if (!listId) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    const recipientIds = Array.isArray(req.body?.recipientIds)
+      ? req.body.recipientIds.map((v: unknown) => Number(v))
+      : [];
+    const result = db.deleteRecipientsBulk(listId, recipientIds);
+    if (!result) {
+      res.status(404).json({ error: 'List not found' });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/lists/:listId/recipients/bulk-update', (req, res) => {
+    const listId = parseIdParam(req.params.listId);
+    if (!listId) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    const rawUpdates = Array.isArray(req.body?.updates) ? req.body.updates : [];
+    const updates = rawUpdates
+      .filter((u: unknown): u is Record<string, unknown> => Boolean(u && typeof u === 'object'))
+      .map((u: Record<string, unknown>) => ({
+        id: Number(u.id),
+        email: typeof u.email === 'string' ? u.email : undefined,
+        name: typeof u.name === 'string' ? u.name : undefined,
+      }));
+    try {
+      const result = db.updateRecipientsBulk(listId, updates);
+      if (!result) {
+        res.status(404).json({ error: 'List not found' });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update recipients',
+      });
+    }
+  });
+
   app.post('/api/lists/preview', upload.single('file'), (req, res) => {
     try {
       const suppressedSet = new Set(
@@ -1339,6 +1384,23 @@ export function createApp(deps: AppDependencies): Express {
       return;
     }
     res.json({ ok: true });
+  });
+
+  app.post('/api/suppressions/bulk-add', (req, res) => {
+    const emails = Array.isArray(req.body?.emails)
+      ? req.body.emails.map((v: unknown) => String(v ?? ''))
+      : [];
+    const reason = String(req.body?.reason ?? 'manual').trim() || 'manual';
+    const addedCount = db.addSuppressionsBulk(emails, reason);
+    res.status(201).json({ ok: true, addedCount });
+  });
+
+  app.post('/api/suppressions/bulk-delete', (req, res) => {
+    const ids = Array.isArray(req.body?.ids)
+      ? req.body.ids.map((v: unknown) => Number(v))
+      : [];
+    const deletedCount = db.removeSuppressionsBulk(ids);
+    res.json({ ok: true, deletedCount });
   });
 
   app.get('/api/unsubscribe', (req, res) => {

@@ -168,6 +168,26 @@ export const api = {
         method: 'DELETE',
       }
     ),
+  bulkDeleteListRecipients: (listId: number, recipientIds: number[]) =>
+    apiFetch<{ list: RecipientListSummary; deletedCount: number }>(
+      `/api/lists/${listId}/recipients/bulk-delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ recipientIds }),
+      }
+    ),
+  bulkUpdateListRecipients: (
+    listId: number,
+    updates: Array<{ id: number; email?: string; name?: string }>
+  ) =>
+    apiFetch<{
+      list: RecipientListSummary;
+      updated: RecipientRow[];
+      skippedDuplicates: string[];
+    }>(`/api/lists/${listId}/recipients/bulk-update`, {
+      method: 'POST',
+      body: JSON.stringify({ updates }),
+    }),
   previewList: (formData: FormData) =>
     apiFetch<ParsedListPreview>('/api/lists/preview', {
       method: 'POST',
@@ -193,6 +213,16 @@ export const api = {
     }),
   removeSuppression: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/suppressions/${id}`, { method: 'DELETE' }),
+  bulkAddSuppressions: (emails: string[], reason = 'manual') =>
+    apiFetch<{ ok: boolean; addedCount: number }>('/api/suppressions/bulk-add', {
+      method: 'POST',
+      body: JSON.stringify({ emails, reason }),
+    }),
+  bulkRemoveSuppressions: (ids: number[]) =>
+    apiFetch<{ ok: boolean; deletedCount: number }>('/api/suppressions/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
 
   // Body files & templates
   parseBodyFile: (file: File) => {

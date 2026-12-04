@@ -55,9 +55,18 @@ export const ListsView: React.FC<ListsViewProps> = ({
   const [editingEmailValue, setEditingEmailValue] = useState('');
   const [editingNameValue, setEditingNameValue] = useState('');
   const [savingRecipient, setSavingRecipient] = useState(false);
+  const [selectedRecipientIds, setSelectedRecipientIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [lastSelectedRecipientId, setLastSelectedRecipientId] = useState<number | null>(null);
+  const [bulkRecipientBusy, setBulkRecipientBusy] = useState(false);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
   const [newSuppressReason, setNewSuppressReason] = useState('manual');
+  const [selectedSuppressionIds, setSelectedSuppressionIds] = useState<Set<number>>(
+    () => new Set()
+  );
+  const [bulkSuppressionBusy, setBulkSuppressionBusy] = useState(false);
 
   const buildFormData = (overrides?: {
     sheet?: string;
@@ -160,6 +169,8 @@ export const ListsView: React.FC<ListsViewProps> = ({
       setInspectFilter(initialFilter);
       setInspectQuery('');
       setEditingRecipientId(null);
+      setSelectedRecipientIds(new Set());
+      setLastSelectedRecipientId(null);
       setInspectingList(res);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to load list', 'error');
@@ -188,6 +199,83 @@ export const ListsView: React.FC<ListsViewProps> = ({
       return true;
     });
   }, [inspectingList, inspectFilter, inspectQuery]);
+
+  const selectableFilteredIds = useMemo(
+    () =>
+      filteredInspectRecipients
+        .map((r) => r.id)
+        .filter((id): id is number => id !== undefined),
+    [filteredInspectRecipients]
+  );
+
+  const allFilteredSelected =
+    selectableFilteredIds.length > 0 &&
+    selectableFilteredIds.every((id) => selectedRecipientIds.has(id));
+
+  const selectedRecipientRows = useMemo(
+    () =>
+      (inspectingList?.recipients ?? []).filter(
+        (r) => r.id !== undefined && selectedRecipientIds.has(r.id)
+      ),
+    [inspectingList, selectedRecipientIds]
+  );
+
+  const selectedFixableRows = useMemo(
+    () => selectedRecipientRows.filter((r) => Boolean(r.suggestedEmail)),
+    [selectedRecipientRows]
+  );
+
+  const selectedSuppressibleEmails = useMemo(
+    () =>
+      selectedRecipientRows
+        .filter((r) => r.isValid && !r.isSuppressed)
+        .map((r) => r.email),
+    [selectedRecipientRows]
+  );
+
+  const toggleRecipientSelection = (recipientId: number, shiftKey: boolean) => {
+    setSelectedRecipientIds((prev) => {
+      const next = new Set(prev);
+      const shouldSelect = !next.has(recipientId);
+
+      if (shiftKey && lastSelectedRecipientId !== null) {
+        const startIdx = selectableFilteredIds.indexOf(lastSelectedRecipientId);
+        const endIdx = selectableFilteredIds.indexOf(recipientId);
+        if (startIdx !== -1 && endIdx !== -1) {
+          const [from, to] = startIdx <= endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+          for (let i = from; i <= to; i++) {
+            const idInRange = selectableFilteredIds[i];
+            if (shouldSelect) {
+              next.add(idInRange);
+            } else {
+              next.delete(idInRange);
+            }
+          }
+          return next;
+        }
+      }
+
+      if (shouldSelect) {
+        next.add(recipientId);
+      } else {
+        next.delete(recipientId);
+      }
+      return next;
+    });
+    setLastSelectedRecipientId(recipientId);
+  };
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedRecipientIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const id of selectableFilteredIds) next.delete(id);
+      } else {
+        for (const id of selectableFilteredIds) next.add(id);
+      }
+      return next;
+    });
+  };
 
   const handleSaveRecipientEdit = async (
     recipientId: number,
@@ -245,9 +333,108 @@ export const ListsView: React.FC<ListsViewProps> = ({
             }
           : null
       );
+      setSelectedRecipientIds((prev) => {
+        if (!prev.has(recipientId)) return prev;
+        const next = new Set(prev);
+        next.delete(recipientId);
+        return next;
+      });
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Delete failed', 'error');
+    }
+  };
+
+  const handleBulkDeleteRecipients = async () => {
+    if (!inspectingList || selectedRecipientIds.size === 0) return;
+    const ids = Array.from(selectedRecipientIds);
+    setBulkRecipientBusy(true);
+    try {
+      const res = await api.bulkDeleteListRecipients(inspectingList.list.id, ids);
+      const removedSet = new Set(ids);
+      setInspectingList((prev) =>
+        prev
+          ? {
+              list: res.list,
+              recipients: prev.recipients.filter(
+                (r) => r.id === undefined || !removedSet.has(r.id)
+              ),
+            }
+          : null
+      );
+      setSelectedRecipientIds(new Set());
+      setLastSelectedRecipientId(null);
+      await onRefresh();
+      onToast(`Removed ${res.deletedCount} recipient row${res.deletedCount === 1 ? '' : 's'}.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Bulk delete failed', 'error');
+    } finally {
+      setBulkRecipientBusy(false);
+    }
+  };
+
+  const handleBulkFixTypos = async () => {
+    if (!inspectingList || selectedFixableRows.length === 0) return;
+    const updates = selectedFixableRows
+      .filter((r) => r.id !== undefined && r.suggestedEmail)
+      .map((r) => ({ id: r.id!, email: r.suggestedEmail! }));
+    if (updates.length === 0) return;
+
+    setBulkRecipientBusy(true);
+    try {
+      const res = await api.bulkUpdateListRecipients(inspectingList.list.id, updates);
+      const updatedMap = new Map(
+        res.updated
+          .filter((u) => u.id !== undefined)
+          .map((u) => [u.id!, u] as const)
+      );
+      setInspectingList((prev) =>
+        prev
+          ? {
+              list: res.list,
+              recipients: prev.recipients.map((r) =>
+                r.id !== undefined && updatedMap.has(r.id) ? updatedMap.get(r.id)! : r
+              ),
+            }
+          : null
+      );
+      setSelectedRecipientIds(new Set());
+      await onRefresh();
+      const dupNote =
+        res.skippedDuplicates.length > 0
+          ? ` (${res.skippedDuplicates.length} skipped — already in list)`
+          : '';
+      onToast(`Applied ${res.updated.length} typo fix${res.updated.length === 1 ? '' : 'es'}${dupNote}.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Bulk fix failed', 'error');
+    } finally {
+      setBulkRecipientBusy(false);
+    }
+  };
+
+  const handleBulkSuppressSelected = async () => {
+    if (!inspectingList || selectedSuppressibleEmails.length === 0) return;
+    setBulkRecipientBusy(true);
+    try {
+      const res = await api.bulkAddSuppressions(selectedSuppressibleEmails, 'manual');
+      const blocked = new Set(selectedSuppressibleEmails.map((e) => e.toLowerCase()));
+      setInspectingList((prev) =>
+        prev
+          ? {
+              ...prev,
+              recipients: prev.recipients.map((r) =>
+                blocked.has(r.email.toLowerCase()) ? { ...r, isSuppressed: true } : r
+              ),
+            }
+          : null
+      );
+      setSelectedRecipientIds(new Set());
+      await onRefresh();
+      onToast(`Added ${res.addedCount} address${res.addedCount === 1 ? '' : 'es'} to suppression list.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Bulk suppress failed', 'error');
+    } finally {
+      setBulkRecipientBusy(false);
     }
   };
 
@@ -278,9 +465,31 @@ export const ListsView: React.FC<ListsViewProps> = ({
   const handleRemoveSuppression = async (id: number) => {
     try {
       await api.removeSuppression(id);
+      setSelectedSuppressionIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       await onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to remove', 'error');
+    }
+  };
+
+  const handleBulkRemoveSuppressions = async () => {
+    if (selectedSuppressionIds.size === 0) return;
+    const ids = Array.from(selectedSuppressionIds);
+    setBulkSuppressionBusy(true);
+    try {
+      const res = await api.bulkRemoveSuppressions(ids);
+      setSelectedSuppressionIds(new Set());
+      await onRefresh();
+      onToast(`Removed ${res.deletedCount} suppression entr${res.deletedCount === 1 ? 'y' : 'ies'}.`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Bulk remove failed', 'error');
+    } finally {
+      setBulkSuppressionBusy(false);
     }
   };
 
@@ -634,7 +843,53 @@ export const ListsView: React.FC<ListsViewProps> = ({
             </button>
           </form>
 
-          <div className="mt-4 divide-y divide-slate-100 rounded-xl border border-slate-200">
+          {suppressions.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+              <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={
+                    suppressions.length > 0 &&
+                    suppressions.every((s) => selectedSuppressionIds.has(s.id))
+                  }
+                  onChange={() => {
+                    const allSelected = suppressions.every((s) =>
+                      selectedSuppressionIds.has(s.id)
+                    );
+                    setSelectedSuppressionIds(
+                      allSelected ? new Set() : new Set(suppressions.map((s) => s.id))
+                    );
+                  }}
+                  className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                Select all ({suppressions.length})
+              </label>
+              {selectedSuppressionIds.size > 0 && (
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-slate-700">
+                    {selectedSuppressionIds.size} selected
+                  </span>
+                  <button
+                    type="button"
+                    disabled={bulkSuppressionBusy}
+                    onClick={() => void handleBulkRemoveSuppressions()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Unblock Selected ({selectedSuppressionIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSuppressionIds(new Set())}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="mt-3 divide-y divide-slate-100 rounded-xl border border-slate-200">
             {suppressions.length === 0 ? (
               <p className="p-6 text-center text-sm text-slate-500">
                 Suppression list is empty.
@@ -643,13 +898,33 @@ export const ListsView: React.FC<ListsViewProps> = ({
               suppressions.map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-sm"
+                  className={`flex items-center justify-between gap-3 px-4 py-2.5 text-sm ${
+                    selectedSuppressionIds.has(s.id) ? 'bg-indigo-50/60' : ''
+                  }`}
                 >
-                  <div className="min-w-0">
-                    <span className="font-medium text-slate-900">{s.email}</span>
-                    <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
-                      {s.reason}
-                    </span>
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={selectedSuppressionIds.has(s.id)}
+                      onChange={() => {
+                        setSelectedSuppressionIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(s.id)) {
+                            next.delete(s.id);
+                          } else {
+                            next.add(s.id);
+                          }
+                          return next;
+                        });
+                      }}
+                      className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <div className="min-w-0">
+                      <span className="font-medium text-slate-900">{s.email}</span>
+                      <span className="ml-2 rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                        {s.reason}
+                      </span>
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -748,10 +1023,71 @@ export const ListsView: React.FC<ListsViewProps> = ({
               </div>
             </div>
 
+            {selectedRecipientIds.size > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-200 bg-indigo-50 px-5 py-2 text-xs">
+                <span className="font-semibold text-indigo-950">
+                  {selectedRecipientIds.size} selected
+                  <span className="ml-1.5 font-normal text-indigo-700">
+                    (Shift+click for range)
+                  </span>
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {selectedFixableRows.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkRecipientBusy}
+                      onClick={() => void handleBulkFixTypos()}
+                      className="rounded-lg border border-amber-300 bg-amber-100 px-2.5 py-1 font-semibold text-amber-900 hover:bg-amber-200 disabled:opacity-50"
+                    >
+                      Fix Typos ({selectedFixableRows.length})
+                    </button>
+                  )}
+                  {selectedSuppressibleEmails.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkRecipientBusy}
+                      onClick={() => void handleBulkSuppressSelected()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      <Ban className="h-3 w-3" /> Block ({selectedSuppressibleEmails.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={bulkRecipientBusy}
+                    onClick={() => void handleBulkDeleteRecipients()}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Delete Selected ({selectedRecipientIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedRecipientIds(new Set());
+                      setLastSelectedRecipientId(null);
+                    }}
+                    className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-50"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 overflow-auto">
               <table className="min-w-full divide-y divide-slate-100 text-xs sm:text-sm">
-                <thead className="sticky top-0 bg-slate-50 text-left text-slate-600">
+                <thead className="sticky top-0 z-10 bg-slate-50 text-left text-slate-600">
                   <tr>
+                    <th className="w-9 px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        title="Select all visible rows"
+                        checked={allFilteredSelected}
+                        disabled={selectableFilteredIds.length === 0}
+                        onChange={toggleSelectAllFiltered}
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                    </th>
                     <th className="px-4 py-2.5">Email</th>
                     <th className="px-4 py-2.5">Name / School</th>
                     <th className="px-4 py-2.5">Status</th>
@@ -762,7 +1098,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
                   {filteredInspectRecipients.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={4}
+                        colSpan={5}
                         className="px-4 py-8 text-center text-xs text-slate-500"
                       >
                         No matching recipients in this view.
@@ -771,10 +1107,25 @@ export const ListsView: React.FC<ListsViewProps> = ({
                   ) : (
                     filteredInspectRecipients.map((r, i) => {
                       const isEditing = r.id !== undefined && editingRecipientId === r.id;
+                      const isSelected = r.id !== undefined && selectedRecipientIds.has(r.id);
                       const secondaryLabel =
                         r.name || r.variables?.school || r.variables?.School || '—';
                       return (
-                        <tr key={`${r.id ?? r.email}-${i}`}>
+                        <tr
+                          key={`${r.id ?? r.email}-${i}`}
+                          className={isSelected ? 'bg-indigo-50/50' : undefined}
+                        >
+                          <td className="px-3 py-2">
+                            {r.id !== undefined && (
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => {}}
+                                onClick={(e) => toggleRecipientSelection(r.id!, e.shiftKey)}
+                                className="h-4 w-4 cursor-pointer rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                              />
+                            )}
+                          </td>
                           <td className="px-4 py-2 font-medium text-slate-800">
                             {isEditing ? (
                               <input

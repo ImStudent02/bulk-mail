@@ -743,3 +743,130 @@ test('edits and deletes individual recipient rows inside saved lists and updates
     db.close();
   }
 });
+
+test('supports bulk delete, bulk typo fixes, and bulk suppressions with draft campaign sync', async () => {
+  const db = new AppDatabase(':memory:');
+  const transport = new MockTransport();
+  const worker = new CampaignWorker(db, transport, undefined, 60000);
+  const app = createApp({ db, transport, worker, port: 3000 });
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const imp = await fetch(`${baseUrl}/api/lists/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        listName: 'Bulk Ops List',
+        filename: 'bulk.csv',
+        rawText: [
+          'Name,Email',
+          'Keep One,keep@gmail.com',
+          'Typo Row,typo@gmil.com',
+          'Dup Target Typo,keep@gmil.com',
+          'Bad One,no-email-here',
+          'Bad Two,www.@broken.org',
+        ].join('\n'),
+      }),
+    }).then((r) => r.json());
+    assert.equal(imp.list.totalCount, 5);
+    assert.equal(imp.list.validCount, 3);
+
+    const camp = await fetch(`${baseUrl}/api/campaigns`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bulk Draft',
+        listId: imp.list.id,
+        subjectTemplate: 'Hi',
+        bodyTextTemplate: 'Hello!',
+        bodyHtmlTemplate: '',
+        bodySourceType: 'editor',
+        aiMode: 'none',
+        protectedTokens: [],
+        senderIds: [],
+        includeUnsubscribe: false,
+        startImmediately: false,
+      }),
+    }).then((r) => r.json());
+    assert.equal(camp.totalJobs, 5);
+    assert.equal(camp.pendingCount, 3);
+    assert.equal(camp.skippedCount, 2);
+
+    const loaded = await fetch(`${baseUrl}/api/lists/${imp.list.id}/recipients`).then((r) =>
+      r.json()
+    );
+    const badIds = loaded.recipients
+      .filter((r: { isValid: boolean }) => !r.isValid)
+      .map((r: { id: number }) => r.id);
+    assert.equal(badIds.length, 2);
+
+    // Bulk delete invalid rows
+    const bulkDelRes = await fetch(
+      `${baseUrl}/api/lists/${imp.list.id}/recipients/bulk-delete`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recipientIds: badIds }),
+      }
+    ).then((r) => r.json());
+    assert.equal(bulkDelRes.deletedCount, 2);
+    assert.equal(bulkDelRes.list.totalCount, 3);
+    assert.equal(bulkDelRes.list.validCount, 3);
+
+    // Bulk fix typos (one succeeds -> typo@gmail.com, one collides with keep@gmail.com -> skipped)
+    const fixable = loaded.recipients.filter(
+      (r: { suggestedEmail?: string }) => Boolean(r.suggestedEmail)
+    );
+    assert.equal(fixable.length, 2);
+    const bulkFixRes = await fetch(
+      `${baseUrl}/api/lists/${imp.list.id}/recipients/bulk-update`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          updates: fixable.map((r: { id: number; suggestedEmail: string }) => ({
+            id: r.id,
+            email: r.suggestedEmail,
+          })),
+        }),
+      }
+    ).then((r) => r.json());
+    assert.equal(bulkFixRes.updated.length, 1);
+    assert.equal(bulkFixRes.updated[0].email, 'typo@gmail.com');
+    assert.deepEqual(bulkFixRes.skippedDuplicates, ['keep@gmail.com']);
+
+    const syncedCamp = await fetch(`${baseUrl}/api/campaigns/${camp.id}`).then((r) =>
+      r.json()
+    );
+    assert.equal(syncedCamp.totalJobs, 3);
+    assert.equal(syncedCamp.pendingCount, 3);
+    assert.equal(syncedCamp.skippedCount, 0);
+
+    // Bulk add & bulk delete suppressions
+    const addSup = await fetch(`${baseUrl}/api/suppressions/bulk-add`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ emails: ['a@example.com', 'b@example.com'], reason: 'manual' }),
+    }).then((r) => r.json());
+    assert.equal(addSup.addedCount, 2);
+
+    const sups = await fetch(`${baseUrl}/api/suppressions`).then((r) => r.json());
+    assert.equal(sups.length, 2);
+    const delSup = await fetch(`${baseUrl}/api/suppressions/bulk-delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: sups.map((s: { id: number }) => s.id) }),
+    }).then((r) => r.json());
+    assert.equal(delSup.deletedCount, 2);
+  } finally {
+    worker.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});
