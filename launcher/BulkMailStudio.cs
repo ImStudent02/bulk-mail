@@ -61,63 +61,119 @@ namespace BulkMailLauncher
             Directory.CreateDirectory(dataDir);
             _logPath = Path.Combine(dataDir, "server.log");
 
-            if (IsPortOpen("127.0.0.1", _port))
+            bool createdNewMutex = false;
+            using (Mutex trayMutex = new Mutex(true, "Local\\BulkMailStudio_TrayInstance", out createdNewMutex))
             {
-                if (openBrowser) OpenUrl("http://localhost:" + _port);
-                return;
-            }
-
-            string nodeExe = FindNodeExecutable();
-            if (nodeExe == null)
-            {
-                MessageBox.Show(
-                    "Node.js (node.exe) was not found in PATH or portable node\\ folder.\nInstall Node.js or place portable node.exe in node\\ before starting BulkMail Studio.",
-                    "BulkMail Studio",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error
-                );
-                return;
-            }
-            EnsureNodeDirOnPath(nodeExe);
-
-            string entryJs = Path.Combine(_appDir, "dist", "server", "index.js");
-            if (!File.Exists(entryJs))
-            {
-                DialogResult buildChoice = MessageBox.Show(
-                    "Production build (dist\\server\\index.js) was not found.\nBuild BulkMail Studio now?",
-                    "BulkMail Studio",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question
-                );
-                if (buildChoice != DialogResult.Yes || !RunBuild())
+                if (!createdNewMutex)
                 {
+                    if (openBrowser) OpenUrl("http://localhost:" + _port);
                     return;
                 }
-            }
 
-            BuildTrayIcon();
-            StartServer(nodeExe, entryJs);
-
-            if (openBrowser)
-            {
-                Thread opener = new Thread(delegate()
+                if (IsPortOpen("127.0.0.1", _port))
                 {
-                    for (int i = 0; i < 30; i++)
+                    if (openBrowser)
                     {
-                        if (IsPortOpen("127.0.0.1", _port))
+                        DialogResult choice = MessageBox.Show(
+                            "Port " + _port + " is already in use (for example by an open terminal server).\n\n" +
+                            "YES = Stop the existing server on port " + _port + " and start the BulkMail tray app\n" +
+                            "NO = Start BulkMail tray app on the next free port\n" +
+                            "Cancel = Open existing http://localhost:" + _port,
+                            "BulkMail Studio — Port " + _port + " Busy",
+                            MessageBoxButtons.YesNoCancel,
+                            MessageBoxIcon.Question
+                        );
+                        if (choice == DialogResult.Yes)
+                        {
+                            StopPortOwner(_port);
+                            if (IsPortOpen("127.0.0.1", _port))
+                            {
+                                MessageBox.Show(
+                                    "Could not stop the process on port " + _port + ".\nClose your terminal server manually or choose a different port in BulkMailStudio.ini.",
+                                    "BulkMail Studio",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Warning
+                                );
+                                return;
+                            }
+                        }
+                        else if (choice == DialogResult.No)
+                        {
+                            int freePort = FindFreePort(_port + 1);
+                            if (freePort < 0)
+                            {
+                                MessageBox.Show("No free port found nearby.", "BulkMail Studio", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                                return;
+                            }
+                            _port = freePort;
+                        }
+                        else
                         {
                             OpenUrl("http://localhost:" + _port);
                             return;
                         }
-                        Thread.Sleep(250);
                     }
-                });
-                opener.IsBackground = true;
-                opener.Start();
-            }
+                    else
+                    {
+                        int freePort = FindFreePort(_port + 1);
+                        if (freePort < 0) return;
+                        _port = freePort;
+                    }
+                }
 
-            Application.ApplicationExit += delegate { StopServer(); };
-            Application.Run();
+                string nodeExe = FindNodeExecutable();
+                if (nodeExe == null)
+                {
+                    MessageBox.Show(
+                        "Node.js (node.exe) was not found in PATH or portable node\\ folder.\nInstall Node.js or place portable node.exe in node\\ before starting BulkMail Studio.",
+                        "BulkMail Studio",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return;
+                }
+                EnsureNodeDirOnPath(nodeExe);
+
+                string entryJs = Path.Combine(_appDir, "dist", "server", "index.js");
+                if (!File.Exists(entryJs))
+                {
+                    DialogResult buildChoice = MessageBox.Show(
+                        "Production build (dist\\server\\index.js) was not found.\nBuild BulkMail Studio now?",
+                        "BulkMail Studio",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question
+                    );
+                    if (buildChoice != DialogResult.Yes || !RunBuild())
+                    {
+                        return;
+                    }
+                }
+
+                BuildTrayIcon();
+                StartServer(nodeExe, entryJs);
+
+                if (openBrowser)
+                {
+                    Thread opener = new Thread(delegate()
+                    {
+                        for (int i = 0; i < 30; i++)
+                        {
+                            if (IsPortOpen("127.0.0.1", _port))
+                            {
+                                OpenUrl("http://localhost:" + _port);
+                                return;
+                            }
+                            Thread.Sleep(250);
+                        }
+                    });
+                    opener.IsBackground = true;
+                    opener.Start();
+                }
+
+                Application.ApplicationExit += delegate { StopServer(); };
+                Application.Run();
+                GC.KeepAlive(trayMutex);
+            }
         }
 
         private static void LoadIniSettings()
@@ -520,6 +576,40 @@ namespace BulkMailLauncher
                 }
             }
             return null;
+        }
+
+        private static int FindFreePort(int startPort)
+        {
+            for (int p = startPort; p < startPort + 30 && p <= 65535; p++)
+            {
+                if (!IsPortOpen("127.0.0.1", p)) return p;
+            }
+            return -1;
+        }
+
+        private static void StopPortOwner(int port)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments =
+                    "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" +
+                    "$pids = Get-NetTCPConnection -LocalPort " + port + " -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique; " +
+                    "foreach ($id in $pids) { if ($id -gt 4) { taskkill /T /F /PID $id | Out-Null } }\"";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                Process p = Process.Start(psi);
+                if (p != null) p.WaitForExit(4000);
+                for (int i = 0; i < 10 && IsPortOpen("127.0.0.1", port); i++)
+                {
+                    Thread.Sleep(200);
+                }
+            }
+            catch
+            {
+                // Ignore errors while releasing port
+            }
         }
 
         private static bool IsPortOpen(string host, int port)
