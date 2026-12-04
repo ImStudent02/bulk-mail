@@ -3,8 +3,140 @@ import { ParsedListPreview, RecipientRow } from '../../shared/types';
 
 const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
+const DOMAIN_TYPO_SUGGESTIONS: Record<string, string> = {
+  'gmil.com': 'gmail.com',
+  'gamil.com': 'gmail.com',
+  'gamail.com': 'gmail.com',
+  'gmai.com': 'gmail.com',
+  'gmial.com': 'gmail.com',
+  'gnail.com': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'gmail.cmo': 'gmail.com',
+  'yaahoo.com': 'yahoo.com',
+  'yaho.com': 'yahoo.com',
+  'yhaoo.com': 'yahoo.com',
+  'yahoo.con': 'yahoo.com',
+  'hotmil.com': 'hotmail.com',
+  'hotmal.com': 'hotmail.com',
+  'outlok.com': 'outlook.com',
+  'rediffmal.com': 'rediffmail.com',
+  'redifmail.com': 'rediffmail.com',
+};
+
+/**
+ * Decodes common HTML entity leaks (&nbsp, &Amp, &Quot) from scraped/PDF spreadsheets
+ * without altering normal words.
+ */
+function decodeHtmlEntityArtifacts(raw: string): string {
+  return raw
+    .replace(/&nbsp;?/gi, ' ')
+    .replace(/&#(?:160|32);?/g, ' ')
+    .replace(/&amp;?(?=[^a-z]|$)/gi, ' & ')
+    .replace(/&quot;?/gi, ' ')
+    .replace(/&apos;?/gi, "'")
+    .replace(/&#34;?/g, ' ')
+    .replace(/&#39;?/g, "'");
+}
+
+/**
+ * Validates email syntax strictly against deliverability rules:
+ * no leading/trailing/consecutive dots, valid local length, and RFC-valid DNS domain labels.
+ */
 export function isValidEmail(email: string): boolean {
-  return EMAIL_REGEX.test(email.trim());
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 254 || !EMAIL_REGEX.test(trimmed)) {
+    return false;
+  }
+
+  const atIndex = trimmed.indexOf('@');
+  const local = trimmed.slice(0, atIndex);
+  const domain = trimmed.slice(atIndex + 1);
+  if (local.length === 0 || local.length > 64 || domain.length > 253) {
+    return false;
+  }
+  if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return false;
+  }
+
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (
+      label.length === 0 ||
+      label.length > 63 ||
+      label.startsWith('-') ||
+      label.endsWith('-')
+    ) {
+      return false;
+    }
+  }
+
+  const tld = labels[labels.length - 1];
+  return /^[a-zA-Z]{2,24}$/.test(tld);
+}
+
+/**
+ * Detects likely domain misspellings on otherwise valid addresses without altering data silently.
+ */
+export function detectEmailQualityIssue(
+  email: string
+): { qualityWarning: string; suggestedEmail?: string } | null {
+  const normalized = email.trim().toLowerCase();
+  if (!isValidEmail(normalized)) return null;
+
+  const atIndex = normalized.indexOf('@');
+  const local = normalized.slice(0, atIndex);
+  const domain = normalized.slice(atIndex + 1);
+
+  const correctedDomain = DOMAIN_TYPO_SUGGESTIONS[domain];
+  if (correctedDomain) {
+    return {
+      qualityWarning: `Possible typo: @${domain} -> @${correctedDomain}`,
+      suggestedEmail: `${local}@${correctedDomain}`,
+    };
+  }
+
+  if (domain.endsWith('.con') || domain.endsWith('.cmo')) {
+    const fixed = `${local}@${domain.slice(0, -3)}com`;
+    return {
+      qualityWarning: `Possible .com typo -> ${fixed}`,
+      suggestedEmail: fixed,
+    };
+  }
+
+  if (domain === 'nfsu.ac') {
+    return {
+      qualityWarning: 'Incomplete academic domain (.ac vs .ac.in)',
+    };
+  }
+
+  if (local.startsWith('www.')) {
+    return {
+      qualityWarning: 'Local part starts with "www." — verify before sending',
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Cleans wrapped newlines, HTML entity leaks (&Amp, &Nbsp, &Quot), and stray edge punctuation
+ * in recipient/organization display names while preserving authentic casing and acronyms.
+ */
+export function cleanDisplayName(raw: string): string {
+  if (!raw) return '';
+  let val = decodeHtmlEntityArtifacts(
+    raw.replace(/[\u200B-\u200D\uFEFF\uFFFD]/g, '').replace(/\u00A0/g, ' ')
+  );
+  val = val
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/[,;&]+$/g, '')
+    .trim();
+  return val;
 }
 
 /**
@@ -30,10 +162,11 @@ function stripGluedPhonePrefix(email: string): string {
  * Returns '' if no valid email is found.
  */
 export function extractEmbeddedEmail(raw: string): string {
-  const normalized = raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\u00A0/g, ' ')
+  const normalized = decodeHtmlEntityArtifacts(
+    raw.replace(/[\u200B-\u200D\uFEFF\uFFFD]/g, '').replace(/\u00A0/g, ' ')
+  )
     .replace(/[\r\n\t]+/g, ' ')
+    .replace(/^mailto:\s*/i, '')
     .trim();
   if (!normalized) return '';
 
@@ -75,10 +208,12 @@ export function extractEmbeddedEmail(raw: string): string {
  */
 export function sanitizeOcrEmail(raw: string): string {
   let val = raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u200B-\u200D\uFEFF\uFFFD]/g, '')
     .replace(/\u00A0/g, ' ')
     .trim()
     .replace(/^["']|["']$/g, '')
+    .trim()
+    .replace(/^mailto:\s*/i, '')
     .trim();
 
   if (!val) return '';
@@ -189,7 +324,7 @@ function findHeaderRowIndex(matrix: unknown[][]): {
   }
 
   const firstRow = matrix[0].map((c) => String(c ?? '').trim());
-  if (firstRow.some((cell) => isValidEmail(cell))) {
+  if (firstRow.some((cell) => cell.includes('@') || /^mailto:/i.test(cell))) {
     return { headerIdx: -1, startIdx: 0 };
   }
 
@@ -199,8 +334,8 @@ function findHeaderRowIndex(matrix: unknown[][]): {
 
   for (let r = 0; r < maxScan; r++) {
     const cells = matrix[r].map((c) => String(c ?? '').trim());
-    if (cells.some((cell) => isValidEmail(cell))) {
-      // Stop once data rows (containing actual email addresses) begin
+    if (cells.some((cell) => cell.includes('@') || /^mailto:/i.test(cell))) {
+      // Stop once data rows (containing email addresses or combined contact cells) begin
       break;
     }
 
@@ -211,7 +346,7 @@ function findHeaderRowIndex(matrix: unknown[][]): {
     for (const cell of nonEmpty) {
       if (/^(e[-_ ]?mail|email_address|mail)$/i.test(cell)) {
         score += 100;
-      } else if (/mail/i.test(cell)) {
+      } else if (cell.length <= 32 && /mail/i.test(cell)) {
         score += 40;
       }
       if (
@@ -252,7 +387,7 @@ function sheetToRecords(sheet: XLSX.WorkSheet): {
   if (headerIdx === -1) {
     const firstRow = matrix[0].map((c) => String(c ?? '').trim());
     headers = firstRow.map((cell, idx) =>
-      isValidEmail(cell) ? 'email' : `col_${idx + 1}`
+      isValidEmail(sanitizeOcrEmail(cell)) ? 'email' : `col_${idx + 1}`
     );
   } else {
     const headerRow = matrix[headerIdx].map((c) => String(c ?? '').trim());
@@ -407,14 +542,32 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
   let duplicateCount = 0;
   let suppressedCount = 0;
   let validCount = 0;
+  let warningCount = 0;
 
   const isStrictEmailCol = /mail/i.test(emailCol);
+  const lastNameCol =
+    nameCol && /^first[-_ ]?name$/i.test(nameCol.trim())
+      ? columns.find(
+          (c) =>
+            c !== emailCol &&
+            c !== nameCol &&
+            /^(last[-_ ]?name|surname|family[-_ ]?name)$/i.test(c.trim())
+        )
+      : undefined;
 
   for (const record of rawRecords) {
     const cellValue = record[emailCol] ?? '';
-    const rawEmail = isStrictEmailCol
+    let rawEmail = isStrictEmailCol
       ? sanitizeOcrEmail(cellValue)
-      : extractEmbeddedEmail(cellValue) || sanitizeOcrEmail(cellValue);
+      : extractEmbeddedEmail(cellValue);
+
+    if (!isStrictEmailCol && !rawEmail && cellValue.trim()) {
+      // Isolate broken '@' token (e.g. "www.@bapugkv.ac.in") for easier manual fix instead of dumping full address paragraph
+      const atTokenMatch = decodeHtmlEntityArtifacts(cellValue)
+        .replace(/[\r\n\t]+/g, ' ')
+        .match(/\S*@\S*/);
+      rawEmail = atTokenMatch ? atTokenMatch[0].replace(/[,;.]+$/, '') : sanitizeOcrEmail(cellValue);
+    }
     if (!rawEmail) continue;
 
     const normalizedEmail = rawEmail.toLowerCase();
@@ -426,8 +579,10 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
 
     const valid = isValidEmail(normalizedEmail);
     const suppressed = options.suppressedEmails?.has(normalizedEmail) ?? false;
+    const qualityIssue = valid ? detectEmailQualityIssue(normalizedEmail) : null;
     if (valid) validCount++;
     if (suppressed) suppressedCount++;
+    if (qualityIssue) warningCount++;
 
     const variables: Record<string, string> = {};
     for (const col of columns) {
@@ -439,10 +594,13 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
       }
     }
 
-    const derivedName = nameCol
-      ? (record[nameCol] ?? '').trim()
+    const rawName = nameCol
+      ? lastNameCol
+        ? `${record[nameCol] ?? ''} ${record[lastNameCol] ?? ''}`
+        : (record[nameCol] ?? '')
       : (variables.name ?? variables.first_name ?? '');
-    if (derivedName && !variables.name) {
+    const derivedName = cleanDisplayName(rawName);
+    if (derivedName) {
       variables.name = derivedName;
     }
     if (!variables.email) {
@@ -455,6 +613,12 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
       variables,
       isValid: valid,
       isSuppressed: suppressed,
+      ...(qualityIssue
+        ? {
+            qualityWarning: qualityIssue.qualityWarning,
+            suggestedEmail: qualityIssue.suggestedEmail,
+          }
+        : {}),
     });
   }
 
@@ -471,6 +635,7 @@ export function parseRecipientListInput(options: ParseListOptions): ParsedListRe
       validCount,
       duplicateCount,
       suppressedCount,
+      warningCount,
       sampleRows: rows.slice(0, 15),
     },
   };

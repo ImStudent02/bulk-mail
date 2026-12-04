@@ -467,7 +467,7 @@ export function createApp(deps: AppDependencies): Express {
       res.status(404).json({ error: 'List not found' });
       return;
     }
-    const limit = Math.min(10000, Math.max(10, Number(req.query.limit) || 2000));
+    const limit = Math.min(25000, Math.max(10, Number(req.query.limit) || 10000));
     res.json({ list, recipients: db.getRecipientsByList(id, limit) });
   });
 

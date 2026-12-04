@@ -145,7 +145,7 @@ export const api = {
 
   // Lists
   listRecipientLists: () => apiFetch<RecipientListSummary[]>('/api/lists'),
-  getListRecipients: (id: number, limit = 2000) =>
+  getListRecipients: (id: number, limit = 10000) =>
     apiFetch<{ list: RecipientListSummary; recipients: RecipientRow[] }>(
       `/api/lists/${id}/recipients?limit=${limit}`
     ),

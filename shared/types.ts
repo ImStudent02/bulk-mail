@@ -153,6 +153,8 @@ export interface RecipientRow {
   variables: Record<string, string>;
   isValid: boolean;
   isSuppressed?: boolean;
+  qualityWarning?: string;
+  suggestedEmail?: string;
 }
 
 export interface ParsedListPreview {
@@ -166,6 +168,7 @@ export interface ParsedListPreview {
   validCount: number;
   duplicateCount: number;
   suppressedCount: number;
+  warningCount?: number;
   sampleRows: RecipientRow[];
 }
 

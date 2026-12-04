@@ -49,10 +49,11 @@ export const ListsView: React.FC<ListsViewProps> = ({
     list: RecipientListSummary;
     recipients: RecipientRow[];
   } | null>(null);
-  const [inspectFilter, setInspectFilter] = useState<'all' | 'valid' | 'invalid'>('all');
+  const [inspectFilter, setInspectFilter] = useState<'all' | 'valid' | 'warnings' | 'invalid'>('all');
   const [inspectQuery, setInspectQuery] = useState('');
   const [editingRecipientId, setEditingRecipientId] = useState<number | null>(null);
   const [editingEmailValue, setEditingEmailValue] = useState('');
+  const [editingNameValue, setEditingNameValue] = useState('');
   const [savingRecipient, setSavingRecipient] = useState(false);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
@@ -152,10 +153,10 @@ export const ListsView: React.FC<ListsViewProps> = ({
 
   const handleInspect = async (
     id: number,
-    initialFilter: 'all' | 'valid' | 'invalid' = 'all'
+    initialFilter: 'all' | 'valid' | 'warnings' | 'invalid' = 'all'
   ) => {
     try {
-      const res = await api.getListRecipients(id, 5000);
+      const res = await api.getListRecipients(id, 10000);
       setInspectFilter(initialFilter);
       setInspectQuery('');
       setEditingRecipientId(null);
@@ -168,8 +169,9 @@ export const ListsView: React.FC<ListsViewProps> = ({
   const inspectCounts = useMemo(() => {
     const list = inspectingList?.recipients ?? [];
     const valid = list.filter((r) => r.isValid).length;
+    const warnings = list.filter((r) => Boolean(r.qualityWarning)).length;
     const invalid = list.length - valid;
-    return { all: list.length, valid, invalid };
+    return { all: list.length, valid, warnings, invalid };
   }, [inspectingList]);
 
   const filteredInspectRecipients = useMemo(() => {
@@ -177,21 +179,34 @@ export const ListsView: React.FC<ListsViewProps> = ({
     const q = inspectQuery.trim().toLowerCase();
     return rows.filter((r) => {
       if (inspectFilter === 'valid' && !r.isValid) return false;
+      if (inspectFilter === 'warnings' && !r.qualityWarning) return false;
       if (inspectFilter === 'invalid' && r.isValid) return false;
       if (q) {
-        const hay = `${r.email} ${r.name} ${r.variables?.school ?? ''}`.toLowerCase();
+        const hay = `${r.email} ${r.name} ${r.variables?.school ?? ''} ${r.variables?.institution ?? ''} ${r.qualityWarning ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [inspectingList, inspectFilter, inspectQuery]);
 
-  const handleSaveRecipientEdit = async (recipientId: number) => {
+  const handleSaveRecipientEdit = async (
+    recipientId: number,
+    emailOverride?: string,
+    nameOverride?: string
+  ) => {
     if (!inspectingList) return;
     setSavingRecipient(true);
     try {
+      const nextEmail = emailOverride ?? editingEmailValue;
+      const nextName =
+        nameOverride !== undefined
+          ? nameOverride
+          : editingRecipientId === recipientId
+            ? editingNameValue
+            : undefined;
       const res = await api.updateListRecipient(inspectingList.list.id, recipientId, {
-        email: editingEmailValue,
+        email: nextEmail,
+        ...(nextName !== undefined ? { name: nextName } : {}),
       });
       setInspectingList((prev) =>
         prev
@@ -207,7 +222,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
       await onRefresh();
       onToast(
         res.recipient.isValid
-          ? `Fixed to ${res.recipient.email} (valid).`
+          ? `Saved ${res.recipient.email} (valid).`
           : `Saved "${res.recipient.email}" (still not valid format).`,
         res.recipient.isValid ? 'success' : 'error'
       );
@@ -401,6 +416,11 @@ export const ListsView: React.FC<ListsViewProps> = ({
                   <span className="text-slate-600">
                     {preview.duplicateCount} duplicates · {preview.suppressedCount}{' '}
                     suppressed
+                    {(preview.warningCount ?? 0) > 0 && (
+                      <span className="ml-1.5 font-semibold text-amber-700">
+                        · {preview.warningCount} typo warnings
+                      </span>
+                    )}
                   </span>
                 </div>
 
@@ -701,6 +721,19 @@ export const ListsView: React.FC<ListsViewProps> = ({
                 >
                   Invalid ({inspectCounts.invalid})
                 </button>
+                {inspectCounts.warnings > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setInspectFilter('warnings')}
+                    className={`rounded-md px-2.5 py-1 transition ${
+                      inspectFilter === 'warnings'
+                        ? 'bg-white text-amber-700 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Warnings ({inspectCounts.warnings})
+                  </button>
+                )}
               </div>
 
               <div className="relative min-w-[180px] flex-1 sm:max-w-xs">
@@ -759,11 +792,35 @@ export const ListsView: React.FC<ListsViewProps> = ({
                                 className="w-full min-w-[200px] rounded-lg border border-indigo-400 px-2.5 py-1 text-xs font-medium focus:outline-none"
                               />
                             ) : (
-                              r.email
+                              <div>
+                                <div>{r.email}</div>
+                                {r.qualityWarning && (
+                                  <div className="mt-0.5 text-[11px] font-medium text-amber-700">
+                                    {r.qualityWarning}
+                                  </div>
+                                )}
+                              </div>
                             )}
                           </td>
-                          <td className="max-w-[200px] truncate px-4 py-2 text-xs text-slate-600">
-                            {secondaryLabel}
+                          <td className="max-w-[220px] truncate px-4 py-2 text-xs text-slate-600">
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                placeholder="Recipient name"
+                                value={editingNameValue}
+                                onChange={(e) => setEditingNameValue(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && r.id) {
+                                    void handleSaveRecipientEdit(r.id);
+                                  } else if (e.key === 'Escape') {
+                                    setEditingRecipientId(null);
+                                  }
+                                }}
+                                className="w-full min-w-[160px] rounded-lg border border-slate-300 px-2 py-1 text-xs text-slate-700 focus:border-indigo-400 focus:outline-none"
+                              />
+                            ) : (
+                              secondaryLabel
+                            )}
                           </td>
                           <td className="px-4 py-2 text-xs">
                             {!r.isValid ? (
@@ -772,6 +829,8 @@ export const ListsView: React.FC<ListsViewProps> = ({
                               <span className="font-semibold text-amber-700">
                                 Suppressed
                               </span>
+                            ) : r.qualityWarning ? (
+                              <span className="font-semibold text-amber-700">Check</span>
                             ) : (
                               <span className="font-semibold text-emerald-700">Valid</span>
                             )}
@@ -785,7 +844,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
                                       type="button"
                                       disabled={savingRecipient}
                                       onClick={() => void handleSaveRecipientEdit(r.id!)}
-                                      title="Save email"
+                                      title="Save email and name"
                                       className="rounded-lg bg-emerald-600 p-1 text-white hover:bg-emerald-700"
                                     >
                                       <Check className="h-3.5 w-3.5" />
@@ -801,13 +860,31 @@ export const ListsView: React.FC<ListsViewProps> = ({
                                   </>
                                 ) : (
                                   <>
+                                    {r.suggestedEmail && (
+                                      <button
+                                        type="button"
+                                        disabled={savingRecipient}
+                                        onClick={() =>
+                                          void handleSaveRecipientEdit(
+                                            r.id!,
+                                            r.suggestedEmail,
+                                            r.name
+                                          )
+                                        }
+                                        title={`Apply suggested fix: ${r.suggestedEmail}`}
+                                        className="rounded-lg border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                                      >
+                                        Fix typo
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setEditingRecipientId(r.id!);
                                         setEditingEmailValue(r.email);
+                                        setEditingNameValue(r.name || '');
                                       }}
-                                      title="Edit email"
+                                      title="Edit email and name"
                                       className="rounded-lg p-1 text-indigo-600 hover:bg-indigo-50"
                                     >
                                       <Edit3 className="h-3.5 w-3.5" />

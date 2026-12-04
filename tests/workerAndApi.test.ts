@@ -713,10 +713,14 @@ test('edits and deletes individual recipient rows inside saved lists and updates
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'fixed.name@school.com' }),
+        body: JSON.stringify({
+          email: 'fixed.name@school.com',
+          name: 'School\nOne &Amp Co&Nbsp',
+        }),
       }
     ).then((r) => r.json());
     assert.equal(edited.recipient.isValid, true);
+    assert.equal(edited.recipient.name, 'School One & Co');
     assert.equal(edited.list.validCount, 2);
 
     const removed = await fetch(

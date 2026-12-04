@@ -24,7 +24,12 @@ import {
   SuppressionDTO,
   TemplateDTO,
 } from '../shared/types';
-import { isValidEmail, sanitizeOcrEmail } from './parsers/listParser';
+import {
+  cleanDisplayName,
+  detectEmailQualityIssue,
+  isValidEmail,
+  sanitizeOcrEmail,
+} from './parsers/listParser';
 import { DEFAULT_AI_SYSTEM_PROMPT } from './presets';
 
 export interface InternalSenderRecord extends SenderDTO {
@@ -699,7 +704,7 @@ export class AppDatabase {
         insertRecipient.run(
           listId,
           row.email.trim().toLowerCase(),
-          row.name.trim(),
+          cleanDisplayName(row.name),
           JSON.stringify(row.variables ?? {}),
           row.isValid ? 1 : 0,
           now
@@ -716,7 +721,7 @@ export class AppDatabase {
     }
   }
 
-  public getRecipientsByList(listId: number, limit = 2000): RecipientRow[] {
+  public getRecipientsByList(listId: number, limit = 10000): RecipientRow[] {
     const suppressedSet = new Set(
       this.listSuppressions().map((s) => s.email.toLowerCase())
     );
@@ -725,13 +730,21 @@ export class AppDatabase {
       .all(listId, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => {
       const email = String(r.email);
+      const valid = Boolean(r.is_valid);
+      const issue = valid ? detectEmailQualityIssue(email) : null;
       return {
         id: Number(r.id),
         email,
         name: String(r.name ?? ''),
         variables: JSON.parse(String(r.variables_json || '{}')),
-        isValid: Boolean(r.is_valid),
+        isValid: valid,
         isSuppressed: suppressedSet.has(email.toLowerCase()),
+        ...(issue
+          ? {
+              qualityWarning: issue.qualityWarning,
+              suggestedEmail: issue.suggestedEmail,
+            }
+          : {}),
       };
     });
   }
@@ -782,11 +795,19 @@ export class AppDatabase {
     }
 
     const nextName =
-      patch.name !== undefined ? patch.name.trim() : String(row.name ?? '');
+      patch.name !== undefined ? cleanDisplayName(patch.name) : String(row.name ?? '');
     const valid = isValidEmail(nextEmail);
     const vars = JSON.parse(String(row.variables_json || '{}')) as Record<string, string>;
     vars.email = nextEmail;
-    if (nextName) vars.name = nextName;
+    if (patch.name !== undefined) {
+      if (nextName) {
+        vars.name = nextName;
+      } else {
+        delete vars.name;
+      }
+    } else if (nextName) {
+      vars.name = nextName;
+    }
 
     this.db.exec('BEGIN');
     try {
@@ -828,6 +849,7 @@ export class AppDatabase {
       this.db.exec('COMMIT');
 
       const suppressed = this.isSuppressed(nextEmail);
+      const issue = valid ? detectEmailQualityIssue(nextEmail) : null;
       return {
         list: list!,
         recipient: {
@@ -837,6 +859,12 @@ export class AppDatabase {
           variables: vars,
           isValid: valid,
           isSuppressed: suppressed,
+          ...(issue
+            ? {
+                qualityWarning: issue.qualityWarning,
+                suggestedEmail: issue.suggestedEmail,
+              }
+            : {}),
         },
       };
     } catch (err) {

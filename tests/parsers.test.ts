@@ -171,6 +171,73 @@ test('extracts embedded emails and unglues concatenated phone numbers from combi
   assert.equal(res.rows[3].email, 'office@gmail.com');
 });
 
+test('enforces RFC email dot/hyphen rules, cleans HTML/newline noise in names, joins First/Last names, and flags provider typos non-destructively', () => {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['Institution', 'Address & contact', 'Extra'],
+    [
+      'Shree Vivekanand Arts &Amp Science\nCollege, Talaja&Nbsp&Quot,',
+      'mailto:info@college.org',
+      'Tag 1',
+    ],
+    [
+      'SHANKERSINH INSTITUTE OF LAW',
+      'Gandhinagar 7923976170 www.@bapugkv.ac.in',
+      'Tag 2',
+    ],
+    [
+      'Govt College Limdi',
+      'Zalod Road 9879879863 gacclimdi@gmil.com',
+      'Tag 3',
+    ],
+    [
+      'Bad Domain Label',
+      'Address bad@-domain..com',
+      'Tag 4',
+    ],
+  ]);
+  XLSX.utils.book_append_sheet(wb, ws, 'Quality');
+  const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+
+  const res = parseRecipientListInput({
+    buffer: buf,
+    filename: 'quality-check.xlsx',
+  });
+
+  assert.equal(res.rows[0].email, 'info@college.org');
+  assert.equal(res.rows[0].isValid, true);
+  assert.equal(res.rows[0].name, 'Shree Vivekanand Arts & Science College, Talaja');
+  assert.equal(res.rows[0].variables.name, 'Shree Vivekanand Arts & Science College, Talaja');
+  // Raw spreadsheet column value stays preserved verbatim
+  assert.equal(
+    res.rows[0].variables.institution,
+    'Shree Vivekanand Arts &Amp Science\nCollege, Talaja&Nbsp&Quot,'
+  );
+
+  // Trailing dot before '@' is caught as invalid with exact isolated token for inline fixing
+  assert.equal(res.rows[1].email, 'www.@bapugkv.ac.in');
+  assert.equal(res.rows[1].isValid, false);
+
+  // Domain typo stays non-destructive (preserved) with warning + suggested fix
+  assert.equal(res.rows[2].email, 'gacclimdi@gmil.com');
+  assert.equal(res.rows[2].isValid, true);
+  assert.equal(res.rows[2].suggestedEmail, 'gacclimdi@gmail.com');
+  assert.ok(res.rows[2].qualityWarning?.includes('gmail.com'));
+  assert.equal(res.preview.warningCount, 1);
+
+  assert.equal(res.rows[3].isValid, false);
+
+  // First Name + Last Name joining while keeping original first_name/last_name variables intact
+  const splitRes = parseRecipientListInput({
+    rawText: 'First Name,Last Name,Email\nPriya,Shah,priya@example.org',
+    filename: 'people.csv',
+  });
+  assert.equal(splitRes.rows[0].name, 'Priya Shah');
+  assert.equal(splitRes.rows[0].variables.name, 'Priya Shah');
+  assert.equal(splitRes.rows[0].variables.first_name, 'Priya');
+  assert.equal(splitRes.rows[0].variables.last_name, 'Shah');
+});
+
 test('parses headerless txt list and Name <email> lines', () => {
   const res = parseRecipientListInput({
     rawText: 'first@example.com\nJane Doe <jane@example.org>',
