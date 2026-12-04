@@ -100,3 +100,8 @@ npm run build:installer
 - **Production `.exe` / Installer (`BulkMailStudio.ini`)**: Defaults to **`Port=45730`** (`OpenBrowser=true`) so it does not collide with local development servers on `3000`/`8080`.
 - If port `45730` is busy or blocked, `BulkMailStudio.exe` automatically selects the next bindable free port (`45730–45830`, fallback `38420–38520`) and tracks it in `data/runtime-port.txt`.
 
+## License
+
+Open source under the [MIT License](LICENSE). Anyone worldwide is free to use, modify, share, and distribute this software.
+
+
