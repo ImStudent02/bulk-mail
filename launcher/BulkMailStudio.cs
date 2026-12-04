@@ -44,13 +44,14 @@ namespace BulkMailLauncher
             if (nodeExe == null)
             {
                 MessageBox.Show(
-                    "Node.js (node.exe) was not found in PATH.\nInstall Node.js or add it to PATH before starting BulkMail Studio.",
+                    "Node.js (node.exe) was not found in PATH or portable node\\ folder.\nInstall Node.js or place portable node.exe in node\\ before starting BulkMail Studio.",
                     "BulkMail Studio",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error
                 );
                 return;
             }
+            EnsureNodeDirOnPath(nodeExe);
 
             string entryJs = Path.Combine(_appDir, "dist", "server", "index.js");
             if (!File.Exists(entryJs))
@@ -316,8 +317,29 @@ namespace BulkMailLauncher
             }
         }
 
+        private static void EnsureNodeDirOnPath(string nodeExe)
+        {
+            string nodeDir = Path.GetDirectoryName(nodeExe);
+            if (string.IsNullOrEmpty(nodeDir)) return;
+            string currentPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+            if (currentPath.IndexOf(nodeDir, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                Environment.SetEnvironmentVariable("PATH", nodeDir + ";" + currentPath);
+            }
+        }
+
         private static string FindNodeExecutable()
         {
+            string[] bundled = new string[]
+            {
+                Path.Combine(_appDir, "node", "node.exe"),
+                Path.Combine(_appDir, "runtime", "node.exe")
+            };
+            foreach (string b in bundled)
+            {
+                if (File.Exists(b)) return b;
+            }
+
             string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string dir in pathEnv.Split(';'))
             {
