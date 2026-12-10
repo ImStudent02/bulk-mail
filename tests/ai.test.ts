@@ -332,3 +332,125 @@ test('OpenAICompatibleRewriteProvider sets reasoning_effort low on NVIDIA Mistra
     globalThis.fetch = originalFetch;
   }
 });
+
+test('generates HTML variant pool preserving styles, data URIs, links, variables, and strips dangerous tags', async () => {
+  const bigDataUri = `data:image/png;base64,${'A'.repeat(120)}`;
+  const baseHtml = `<style>.cta{background:#4f46e5;color:#fff;}</style><div><h2>Hi {{name|there}},</h2><img src="${bigDataUri}" alt="Logo" /><p>Grab SAVE30 on our spring release.</p><a class="cta" href="https://shop.test/deal">Claim Deal</a></div>`;
+
+  const capturedPrompts: string[] = [];
+  const originalFetch = globalThis.fetch;
+  let callIndex = 0;
+
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    callIndex++;
+    const payload = JSON.parse(String(init?.body ?? '{}')) as {
+      messages?: Array<{ role: string; content: string }>;
+    };
+    const userMsg = payload.messages?.find((m) => m.role === 'user')?.content ?? '';
+    capturedPrompts.push(userMsg);
+
+    const htmlReply =
+      callIndex === 1
+        ? `__BM_STYLE_0__<div><h2>Hello {{name|there}},</h2><img src="__BM_DATA_0__" alt="Logo" /><p>Enjoy SAVE30 during our spring launch!</p><a class="cta" href="https://shop.test/deal">Unlock Offer</a><script>alert(1)</script></div>`
+        : `__BM_STYLE_0__<div><h2>Hey {{name|there}},</h2><img src="__BM_DATA_0__" alt="Logo" /><p>Unlock savings at our store today.</p><a class="cta" href="https://shop.test/other">Shop Now</a></div>`;
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                subject:
+                  callIndex === 1
+                    ? 'Spring savings for {{name|there}}'
+                    : 'Fresh note for {{name|there}}',
+                bodyHtml: htmlReply,
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const generated = await generateVariantPool({
+      subjectTemplate: 'Offer for {{name|there}}',
+      bodyHtmlTemplate: baseHtml,
+      bodyTextTemplate: '',
+      protectedTokens: ['SAVE30'],
+      aiConfig: {
+        ...baseConfig,
+        mode: 'openai_compatible',
+        providerName: 'Mock AI',
+        endpointUrl: 'http://127.0.0.1:9999/v1',
+        model: 'gpt-test',
+      },
+      count: 2,
+    });
+
+    assert.equal(generated.length, 2);
+    // Heavy data URI and <style> block were masked out of prompt tokens
+    assert.ok(capturedPrompts[0].includes('__BM_STYLE_0__'));
+    assert.ok(capturedPrompts[0].includes('__BM_DATA_0__'));
+    assert.ok(!capturedPrompts[0].includes(bigDataUri));
+
+    // Variant 1 restored style/data URI cleanly, kept link/token, and stripped <script>
+    assert.equal(generated[0].approved, true);
+    assert.equal(generated[0].validationWarnings.length, 0);
+    assert.ok(generated[0].bodyHtml.includes('<style>.cta{background:#4f46e5;color:#fff;}</style>'));
+    assert.ok(generated[0].bodyHtml.includes(`src="${bigDataUri}"`));
+    assert.ok(generated[0].bodyHtml.includes('https://shop.test/deal'));
+    assert.ok(!generated[0].bodyHtml.includes('<script>'));
+    assert.ok(generated[0].bodyText.includes('SAVE30'));
+
+    // Variant 2 dropped SAVE30 and https://shop.test/deal, so it is flagged for review
+    assert.equal(generated[1].approved, false);
+    assert.ok(generated[1].validationWarnings.some((w) => w.includes('SAVE30')));
+    assert.ok(
+      generated[1].validationWarnings.some((w) => w.includes('https://shop.test/deal'))
+    );
+
+    // Prepare final email picks the approved HTML variant cleanly
+    const prepared = await prepareEmailContent({
+      subjectTemplate: 'Fallback',
+      bodyHtmlTemplate: baseHtml,
+      bodyTextTemplate: '',
+      variables: { name: 'Elena' },
+      recipientEmail: 'elena@example.com',
+      protectedTokens: ['SAVE30'],
+      variants: generated,
+      aiMode: 'variant_pool',
+      aiConfig: baseConfig,
+      includeUnsubscribe: false,
+      rng: () => 0.1,
+    });
+
+    assert.equal(prepared.subject, 'Spring savings for Elena');
+    assert.ok(prepared.bodyHtml.includes('Hello Elena,'));
+    assert.ok(prepared.bodyHtml.includes('https://shop.test/deal'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('spintax HTML variant pool syncs HTML and plain text consistently', async () => {
+  const variants = await generateVariantPool({
+    subjectTemplate: '{Quick|Brief} update for {{name}}',
+    bodyHtmlTemplate: '<p>{Hi|Hello} {{name}},</p><p>Visit https://shop.test today.</p>',
+    bodyTextTemplate: '',
+    protectedTokens: [],
+    aiConfig: baseConfig,
+    generatorMode: 'spintax',
+    count: 2,
+  });
+
+  assert.ok(variants.length >= 1);
+  for (const v of variants) {
+    assert.ok(v.bodyHtml.includes('<p>'));
+    assert.ok(v.bodyHtml.includes('https://shop.test'));
+    const expectedGreeting = v.bodyHtml.includes('Hi {{name}}') ? 'Hi {{name}}' : 'Hello {{name}}';
+    assert.ok(v.bodyText.includes(expectedGreeting));
+  }
+});

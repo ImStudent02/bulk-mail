@@ -41,7 +41,31 @@ import type {
 } from '../../../shared/types';
 import type { ComposerSeed } from '../App';
 import { api, PreviewOutputItem } from '../api';
+import { HtmlEmailPreview } from './HtmlEmailPreview';
 import { SenderFormModal } from './SenderFormModal';
+
+const DEFAULT_SUBJECT = 'Quick announcement for {{name|there}}';
+const DEFAULT_BODY_TEXT =
+  'Hi {{name|there}},\n\nWe wanted to share an important update with you.\n\nBest regards,\nThe Team';
+
+function stripHtmlToText(html: string): string {
+  return html
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|li|tr|blockquote)>/gi, '\n\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<a[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '$2 ($1)')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 interface ComposeViewProps {
   lists: RecipientListSummary[];
@@ -98,13 +122,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
   // BODY (Right 50%): Email Subject & Body (upload file or write directly)
   const [campaignName, setCampaignName] = useState('');
-  const [subject, setSubject] = useState(
-    'Quick announcement for {{name|there}}'
-  );
-  const [bodyText, setBodyText] = useState(
-    'Hi {{name|there}},\n\nWe wanted to share an important update with you.\n\nBest regards,\nThe Team'
-  );
+  const [subject, setSubject] = useState(DEFAULT_SUBJECT);
+  const [bodyText, setBodyText] = useState(DEFAULT_BODY_TEXT);
   const [bodyHtml, setBodyHtml] = useState('');
+  const [textManuallyEdited, setTextManuallyEdited] = useState(false);
   const [bodySourceType, setBodySourceType] = useState<BodySourceType>('editor');
   const [uploadedBodyFilename, setUploadedBodyFilename] = useState<string | null>(null);
   const [editTab, setEditTab] = useState<'text' | 'html' | 'preview'>('text');
@@ -133,6 +154,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const [variantElapsedSec, setVariantElapsedSec] = useState(0);
   const [variantError, setVariantError] = useState<string | null>(null);
   const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
+  const [variantViewModes, setVariantViewModes] = useState<
+    Record<string, 'preview' | 'html' | 'text'>
+  >({});
+  const [expandedVariantIds, setExpandedVariantIds] = useState<Record<string, boolean>>({});
   const variantAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -155,6 +180,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
 
   // Preview & Test Send
   const [previews, setPreviews] = useState<PreviewOutputItem[]>([]);
+  const [samplePreviewMode, setSamplePreviewMode] = useState<'preview' | 'text'>('preview');
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [testEmail, setTestEmail] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
@@ -182,13 +208,22 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setSubject(c.subjectTemplate);
     setBodyText(c.bodyTextTemplate);
     setBodyHtml(c.bodyHtmlTemplate);
+    setTextManuallyEdited(false);
     setBodySourceType(c.bodySourceType);
     setUploadedBodyFilename(null);
-    setEditTab(!c.bodyTextTemplate && c.bodyHtmlTemplate ? 'html' : 'text');
+    setEditTab(
+      !c.bodyTextTemplate && c.bodyHtmlTemplate
+        ? 'html'
+        : c.bodyHtmlTemplate && (c.bodySourceType === 'html' || c.bodySourceType === 'docx')
+          ? 'preview'
+          : 'text'
+    );
     setAttachments(c.attachments ?? []);
     setAiMode(c.aiMode);
     setProtectedTokensRaw((c.protectedTokens ?? []).join(', '));
     setVariants(c.variants ?? []);
+    setVariantViewModes({});
+    setExpandedVariantIds({});
     setEditingVariantId(null);
     setIncludeUnsubscribe(c.includeUnsubscribe);
     setDedupeDays(c.dedupeDays ?? 0);
@@ -225,17 +260,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   const handleResetCompose = () => {
     onClearSeed?.();
     setCampaignName('');
-    setSubject('Quick announcement for {{name|there}}');
-    setBodyText(
-      'Hi {{name|there}},\n\nWe wanted to share an important update with you.\n\nBest regards,\nThe Team'
-    );
+    setSubject(DEFAULT_SUBJECT);
+    setBodyText(DEFAULT_BODY_TEXT);
     setBodyHtml('');
+    setTextManuallyEdited(false);
     setBodySourceType('editor');
     setUploadedBodyFilename(null);
     setEditTab('text');
     setAttachments([]);
     setProtectedTokensRaw('');
     setVariants([]);
+    setVariantViewModes({});
+    setExpandedVariantIds({});
     setAiMode('none');
     setEditingVariantId(null);
     setDedupeDays(0);
@@ -357,6 +393,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       }
       setBodyText(parsed.bodyText);
       setBodyHtml(parsed.bodyHtml);
+      setTextManuallyEdited(false);
       setBodySourceType(parsed.sourceType);
       setUploadedBodyFilename(parsed.sourceFilename);
       setEditTab(parsed.sourceType === 'html' || parsed.sourceType === 'docx' ? 'preview' : 'text');
@@ -374,8 +411,14 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     setSubject(tpl.subject);
     setBodyText(tpl.bodyText);
     setBodyHtml(tpl.bodyHtml);
+    setTextManuallyEdited(false);
     setBodySourceType(tpl.sourceType);
     setUploadedBodyFilename(tpl.sourceFilename);
+    setEditTab(
+      tpl.bodyHtml.trim() && (tpl.sourceType === 'html' || tpl.sourceType === 'docx')
+        ? 'preview'
+        : 'text'
+    );
     onToast(`Loaded template "${tpl.name}".`);
   };
 
@@ -459,14 +502,27 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
     [validatedVariants]
   );
 
+  const hasHtmlCampaign = useMemo(
+    () =>
+      bodyHtml.trim().length > 0 &&
+      (bodySourceType === 'html' ||
+        bodySourceType === 'docx' ||
+        bodySourceType === 'md' ||
+        editTab !== 'text'),
+    [bodyHtml, bodySourceType, editTab]
+  );
+
   const handleGenerateVariantPool = async () => {
     if (!subject.trim() || (!bodyText.trim() && !bodyHtml.trim())) {
       onToast('Write or upload a Subject and Email Body first.', 'error');
       return;
     }
+    const htmlTemplateForAi = hasHtmlCampaign ? bodyHtml : '';
     const hasConfiguredAi =
       aiConfig?.mode === 'ollama' || aiConfig?.mode === 'openai_compatible';
-    const hasSpintax = /\{[^{}]*\|[^{}]*\}/.test(`${subject}\n${bodyText}`);
+    const hasSpintax = /\{[^{}]*\|[^{}]*\}/.test(
+      `${subject}\n${bodyText}\n${htmlTemplateForAi}`
+    );
     const autoGeneratorMode = hasConfiguredAi
       ? undefined
       : hasSpintax
@@ -485,7 +541,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       const res = await api.generateVariantsStream(
         {
           subjectTemplate: subject,
-          bodyHtmlTemplate: bodyHtml,
+          bodyHtmlTemplate: htmlTemplateForAi,
           bodyTextTemplate: bodyText,
           protectedTokens,
           listId: selectedListId || undefined,
@@ -530,13 +586,15 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   };
 
   const handleAddManualVariant = () => {
+    const manualHtml = hasHtmlCampaign ? bodyHtml : '';
+    const manualText = manualHtml ? stripHtmlToText(manualHtml) || bodyText : bodyText;
     const warnings = validateCampaignVariant({
       variantSubject: subject,
-      variantBodyText: bodyText,
-      variantBodyHtml: bodyHtml,
+      variantBodyText: manualText,
+      variantBodyHtml: manualHtml,
       baseSubject: subject,
       baseBodyText: bodyText,
-      baseBodyHtml: bodyHtml,
+      baseBodyHtml: manualHtml,
       protectedTokens,
       availableColumns: activeList?.columns ?? [],
     });
@@ -546,32 +604,34 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
           ? crypto.randomUUID()
           : `var-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       subject,
-      bodyText,
-      bodyHtml: editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml,
+      bodyText: manualText,
+      bodyHtml: manualHtml,
       approved: warnings.length === 0,
       source: 'manual',
       validationWarnings: warnings,
       createdAt: new Date().toISOString(),
     };
     setVariants((prev) => [...prev, newItem]);
+    if (manualHtml) {
+      setVariantViewModes((prev) => ({ ...prev, [newItem.id]: 'html' }));
+    }
     setEditingVariantId(newItem.id);
     setAiMode('variant_pool');
   };
 
   const handleUpdateVariant = (
     id: string,
-    patch: Partial<Pick<CampaignVariant, 'subject' | 'bodyText' | 'approved'>>
+    patch: Partial<Pick<CampaignVariant, 'subject' | 'bodyText' | 'bodyHtml' | 'approved'>>
   ) => {
     setVariants((prev) =>
-      prev.map((v) =>
-        v.id === id
-          ? {
-              ...v,
-              ...patch,
-              bodyHtml: patch.bodyText !== undefined ? '' : v.bodyHtml,
-            }
-          : v
-      )
+      prev.map((v) => {
+        if (v.id !== id) return v;
+        const next: CampaignVariant = { ...v, ...patch };
+        if (patch.bodyHtml !== undefined) {
+          next.bodyText = stripHtmlToText(patch.bodyHtml);
+        }
+        return next;
+      })
     );
   };
 
@@ -591,6 +651,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
   };
 
   const insertToken = (snippet: string) => {
+    if (editTab === 'html') {
+      setBodyHtml((prev) => {
+        const next = `${prev}${prev.endsWith(' ') || prev === '' ? '' : ' '}${snippet}`;
+        setBodySourceType('html');
+        if (!textManuallyEdited) {
+          setBodyText(stripHtmlToText(next));
+        }
+        return next;
+      });
+      return;
+    }
+    setTextManuallyEdited(true);
     setBodyText((prev) => `${prev}${prev.endsWith(' ') || prev === '' ? '' : ' '}${snippet}`);
   };
 
@@ -603,7 +675,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       }
       const res = await api.previewAI({
         subjectTemplate: subject,
-        bodyHtmlTemplate: bodyHtml,
+        bodyHtmlTemplate: hasHtmlCampaign ? bodyHtml : '',
         bodyTextTemplate: bodyText,
         aiMode,
         protectedTokens,
@@ -613,6 +685,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         count: 2,
       });
       setPreviews(res.previews);
+      setSamplePreviewMode(hasHtmlCampaign ? 'preview' : 'text');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Preview failed', 'error');
     } finally {
@@ -635,7 +708,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         senderId: effectiveTestSenderId,
         testEmail: testEmail.trim(),
         subjectTemplate: subject,
-        bodyHtmlTemplate: bodyHtml,
+        bodyHtmlTemplate: hasHtmlCampaign ? bodyHtml : '',
         bodyTextTemplate: bodyText,
         aiMode,
         protectedTokens,
@@ -690,8 +763,7 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
       const name =
         campaignName.trim() ||
         `${activeList?.name ?? 'Campaign'} (${new Date().toLocaleDateString()})`;
-      const htmlPayload =
-        editTab === 'text' && bodySourceType === 'editor' ? '' : bodyHtml;
+      const htmlPayload = hasHtmlCampaign ? bodyHtml : '';
 
       const scheduledIso = scheduledAtInput
         ? new Date(scheduledAtInput).toISOString()
@@ -1214,7 +1286,10 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 value={bodyText}
                 onChange={(e) => {
                   setBodyText(e.target.value);
-                  if (bodySourceType === 'editor') setBodyHtml('');
+                  setTextManuallyEdited(true);
+                  if (bodySourceType === 'editor' || bodySourceType === 'txt') {
+                    setBodyHtml('');
+                  }
                 }}
                 placeholder="Write your promotional email or announcement here..."
                 className="w-full rounded-xl border border-slate-300 p-3 text-sm leading-relaxed focus:border-indigo-500 focus:outline-none"
@@ -1226,8 +1301,12 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 rows={7}
                 value={bodyHtml}
                 onChange={(e) => {
-                  setBodyHtml(e.target.value);
-                  setBodySourceType('html');
+                  const nextHtml = e.target.value;
+                  setBodyHtml(nextHtml);
+                  setBodySourceType(nextHtml.trim() ? 'html' : 'editor');
+                  if (!textManuallyEdited) {
+                    setBodyText(stripHtmlToText(nextHtml));
+                  }
                 }}
                 placeholder="<p>Hi {{name}},</p>"
                 className="w-full rounded-xl border border-slate-300 p-3 font-mono text-xs focus:border-indigo-500 focus:outline-none"
@@ -1235,11 +1314,17 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
             )}
 
             {editTab === 'preview' && (
-              <div className="min-h-[170px] max-h-64 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-800">
-                {bodyHtml ? (
-                  <div dangerouslySetInnerHTML={{ __html: bodyHtml }} />
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-2 text-sm text-slate-800">
+                {bodyHtml.trim() ? (
+                  <HtmlEmailPreview
+                    html={bodyHtml}
+                    title="Composer HTML Preview"
+                    className="h-56 border-0"
+                  />
                 ) : (
-                  <div className="whitespace-pre-wrap">{bodyText}</div>
+                  <div className="min-h-[170px] max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-3">
+                    {bodyText}
+                  </div>
                 )}
               </div>
             )}
@@ -1561,10 +1646,18 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                 )}
               </div>
             ) : (
-              <div className="max-h-[420px] space-y-2 overflow-y-auto pr-1">
+              <div className="max-h-[720px] space-y-2.5 overflow-y-auto pr-1">
                 {validatedVariants.map((v, idx) => {
                   const hasWarnings = v.validationWarnings.length > 0;
                   const isEditingThis = editingVariantId === v.id;
+                  const variantHasHtml = v.bodyHtml.trim().length > 0;
+                  const activeViewMode: 'preview' | 'html' | 'text' = variantHasHtml
+                    ? (variantViewModes[v.id] ?? (isEditingThis ? 'html' : 'preview'))
+                    : isEditingThis && variantViewModes[v.id] === 'html'
+                      ? 'html'
+                      : 'text';
+                  const isExpanded = Boolean(expandedVariantIds[v.id]);
+
                   return (
                     <div
                       key={v.id}
@@ -1577,8 +1670,13 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-bold text-slate-800">Version {idx + 1}</span>
+                          {variantHasHtml && (
+                            <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+                              HTML
+                            </span>
+                          )}
                           {hasWarnings ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
                               <AlertTriangle className="h-3 w-3" /> Check text
@@ -1590,7 +1688,60 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(variantHasHtml || isEditingThis) && (
+                            <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-[11px] font-semibold">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVariantViewModes((prev) => ({
+                                    ...prev,
+                                    [v.id]: 'preview',
+                                  }))
+                                }
+                                className={`rounded-md px-2 py-0.5 ${
+                                  activeViewMode === 'preview'
+                                    ? 'bg-white text-indigo-700 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Preview
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVariantViewModes((prev) => ({
+                                    ...prev,
+                                    [v.id]: 'html',
+                                  }))
+                                }
+                                className={`rounded-md px-2 py-0.5 ${
+                                  activeViewMode === 'html'
+                                    ? 'bg-white text-indigo-700 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                HTML
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVariantViewModes((prev) => ({
+                                    ...prev,
+                                    [v.id]: 'text',
+                                  }))
+                                }
+                                className={`rounded-md px-2 py-0.5 ${
+                                  activeViewMode === 'text'
+                                    ? 'bg-white text-indigo-700 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Text
+                              </button>
+                            </div>
+                          )}
+
                           <button
                             type="button"
                             onClick={() =>
@@ -1653,15 +1804,77 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
                             placeholder="Subject line..."
                             className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:border-indigo-500 focus:outline-none"
                           />
-                          <textarea
-                            rows={4}
-                            value={v.bodyText}
-                            onChange={(e) =>
-                              handleUpdateVariant(v.id, { bodyText: e.target.value })
-                            }
-                            placeholder="Email body..."
-                            className="w-full rounded-lg border border-slate-300 p-2.5 text-xs leading-relaxed text-slate-700 focus:border-indigo-500 focus:outline-none"
+                          {activeViewMode === 'preview' ? (
+                            variantHasHtml ? (
+                              <HtmlEmailPreview
+                                html={v.bodyHtml}
+                                title={`Version ${idx + 1} Live Preview`}
+                                className="h-56"
+                              />
+                            ) : (
+                              <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 whitespace-pre-wrap text-slate-700">
+                                {v.bodyText || '(Empty body)'}
+                              </div>
+                            )
+                          ) : activeViewMode === 'html' ? (
+                            <textarea
+                              rows={6}
+                              value={v.bodyHtml}
+                              onChange={(e) =>
+                                handleUpdateVariant(v.id, { bodyHtml: e.target.value })
+                              }
+                              placeholder="<p>HTML version body...</p>"
+                              className="w-full rounded-lg border border-slate-300 p-2.5 font-mono text-xs leading-relaxed text-slate-700 focus:border-indigo-500 focus:outline-none"
+                            />
+                          ) : (
+                            <textarea
+                              rows={5}
+                              value={v.bodyText}
+                              onChange={(e) =>
+                                handleUpdateVariant(v.id, { bodyText: e.target.value })
+                              }
+                              placeholder="Email body..."
+                              className="w-full rounded-lg border border-slate-300 p-2.5 text-xs leading-relaxed text-slate-700 focus:border-indigo-500 focus:outline-none"
+                            />
+                          )}
+                        </div>
+                      ) : variantHasHtml && activeViewMode === 'preview' ? (
+                        <div className="mt-2 space-y-1.5 rounded-lg bg-slate-50/80 p-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="truncate font-semibold text-slate-900">
+                              Subject: {v.subject || '(No subject)'}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedVariantIds((prev) => ({
+                                  ...prev,
+                                  [v.id]: !isExpanded,
+                                }))
+                              }
+                              className="shrink-0 text-[11px] font-semibold text-indigo-700 hover:underline"
+                            >
+                              {isExpanded ? 'Compact' : 'Expand'}
+                            </button>
+                          </div>
+                          <HtmlEmailPreview
+                            html={v.bodyHtml}
+                            title={`Version ${idx + 1} HTML Preview`}
+                            className={isExpanded ? 'h-80' : 'h-44'}
                           />
+                        </div>
+                      ) : variantHasHtml && activeViewMode === 'html' ? (
+                        <div
+                          onClick={() => setEditingVariantId(v.id)}
+                          className="mt-2 cursor-pointer rounded-lg bg-slate-50/80 px-3 py-2 hover:bg-slate-100/80"
+                          title="Click to edit this HTML version"
+                        >
+                          <div className="truncate font-semibold text-slate-900">
+                            {v.subject || '(No subject)'}
+                          </div>
+                          <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-slate-600">
+                            {v.bodyHtml}
+                          </pre>
                         </div>
                       ) : (
                         <div
@@ -1802,26 +2015,66 @@ export const ComposeView: React.FC<ComposeViewProps> = ({
         </div>
 
         {previews.length > 0 && (
-          <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-            {previews.map((p, idx) => (
-              <div
-                key={idx}
-                className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 text-xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-indigo-900">Sample #{idx + 1}</span>
-                  <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                    {p.providerLabel}
-                  </span>
-                </div>
-                <div className="mt-1.5 font-semibold text-slate-900">
-                  Subject: {p.subject}
-                </div>
-                <div className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2.5 text-slate-700">
-                  {p.bodyText}
+          <div className="mt-4 space-y-2">
+            {previews.some((p) => p.bodyHtml.trim().length > 0) && (
+              <div className="flex items-center justify-end gap-2 text-xs">
+                <div className="inline-flex rounded-lg bg-slate-100 p-0.5 font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setSamplePreviewMode('preview')}
+                    className={`rounded-md px-2.5 py-1 ${
+                      samplePreviewMode === 'preview'
+                        ? 'bg-white text-indigo-700 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    HTML Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSamplePreviewMode('text')}
+                    className={`rounded-md px-2.5 py-1 ${
+                      samplePreviewMode === 'text'
+                        ? 'bg-white text-indigo-700 shadow-xs'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    Plain Text
+                  </button>
                 </div>
               </div>
-            ))}
+            )}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {previews.map((p, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-indigo-900">Sample #{idx + 1}</span>
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                      {p.providerLabel}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 font-semibold text-slate-900">
+                    Subject: {p.subject}
+                  </div>
+                  {samplePreviewMode === 'preview' && p.bodyHtml.trim() ? (
+                    <div className="mt-1.5">
+                      <HtmlEmailPreview
+                        html={p.bodyHtml}
+                        title={`Sample ${idx + 1} HTML Preview`}
+                        className="h-52"
+                      />
+                    </div>
+                  ) : (
+                    <div className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap rounded-lg bg-white p-2.5 text-slate-700">
+                      {p.bodyText}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
 

@@ -51,6 +51,35 @@ export function sanitizeEmailHtml(rawHtml: string): string {
   });
 }
 
+const AI_EXTRA_EMAIL_TAGS = [
+  'center',
+  'font',
+  'small',
+  'section',
+  'header',
+  'footer',
+  'article',
+  'main',
+  'button',
+];
+
+export function sanitizeAiEmailHtml(rawHtml: string): string {
+  return sanitizeHtml(rawHtml, {
+    allowedTags: [...ALLOWED_EMAIL_TAGS, ...AI_EXTRA_EMAIL_TAGS],
+    allowedAttributes: {
+      '*': ['style', 'class', 'align', 'valign', 'bgcolor', 'color', 'dir'],
+      a: ['href', 'name', 'target', 'rel', 'style', 'class'],
+      img: ['src', 'alt', 'width', 'height', 'style', 'border'],
+      table: ['width', 'cellpadding', 'cellspacing', 'border', 'style', 'align', 'bgcolor'],
+      td: ['width', 'height', 'colspan', 'rowspan', 'valign', 'align', 'style', 'bgcolor'],
+      th: ['width', 'height', 'colspan', 'rowspan', 'valign', 'align', 'style', 'bgcolor'],
+      font: ['color', 'face', 'size'],
+    },
+    allowedSchemes: ['http', 'https', 'mailto', 'cid', 'data'],
+    allowProtocolRelative: false,
+  });
+}
+
 function escapeHtml(input: string): string {
   return input
     .replace(/&/g, '&amp;')

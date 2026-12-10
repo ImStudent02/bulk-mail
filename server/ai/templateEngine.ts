@@ -66,14 +66,15 @@ export function extractUrls(text: string): string[] {
 export function collectProtectedTokens(
   subject: string,
   bodyText: string,
-  explicitTokens: string[]
+  explicitTokens: string[],
+  bodyHtml = ''
 ): string[] {
   const tokens = new Set<string>();
   for (const t of explicitTokens) {
     const trimmed = t.trim();
     if (trimmed) tokens.add(trimmed);
   }
-  for (const url of extractUrls(`${subject}\n${bodyText}`)) {
+  for (const url of extractUrls(`${subject}\n${bodyText}\n${bodyHtml}`)) {
     tokens.add(url);
   }
   return Array.from(tokens);

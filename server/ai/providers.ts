@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { validateCampaignVariant } from '../../shared/contentLint';
 import { AIMode, CampaignVariant } from '../../shared/types';
 import { InternalAIConfig } from '../db';
-import { htmlToPlainText, textToCleanHtml } from '../parsers/bodyParser';
+import {
+  htmlToPlainText,
+  sanitizeAiEmailHtml,
+  textToCleanHtml,
+} from '../parsers/bodyParser';
 import {
   appendUnsubscribeFooter,
   collectProtectedTokens,
@@ -38,45 +42,167 @@ export interface AIRewriteProvider {
   testConnection(): Promise<{ ok: boolean; message: string; models?: string[] }>;
 }
 
-function buildRewriteMessages(
-  systemPrompt: string,
-  subject: string,
-  bodyText: string,
-  protectedTokens: string[],
-  variationHint?: string,
-  avoidExamples?: string[]
-) {
+interface HtmlMaskMap {
+  dataUris: Array<{ token: string; value: string }>;
+  styleBlocks: Array<{ token: string; value: string }>;
+  svgBlocks: Array<{ token: string; value: string }>;
+}
+
+function maskHtmlHeavySegments(html: string): {
+  maskedHtml: string;
+  maskMap: HtmlMaskMap;
+} {
+  const styleBlocks: Array<{ token: string; value: string }> = [];
+  const svgBlocks: Array<{ token: string; value: string }> = [];
+  const dataUris: Array<{ token: string; value: string }> = [];
+
+  let working = html.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, (match) => {
+    const token = `__BM_STYLE_${styleBlocks.length}__`;
+    styleBlocks.push({ token, value: match });
+    return token;
+  });
+
+  working = working.replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, (match) => {
+    const token = `__BM_SVG_${svgBlocks.length}__`;
+    svgBlocks.push({ token, value: match });
+    return token;
+  });
+
+  working = working.replace(/data:[^"')\s<>]+/gi, (match) => {
+    if (match.length < 64) return match;
+    const token = `__BM_DATA_${dataUris.length}__`;
+    dataUris.push({ token, value: match });
+    return token;
+  });
+
+  return {
+    maskedHtml: working,
+    maskMap: { dataUris, styleBlocks, svgBlocks },
+  };
+}
+
+function unmaskHtmlHeavySegments(html: string, maskMap: HtmlMaskMap): string {
+  let restored = html;
+  for (const entry of maskMap.dataUris) {
+    restored = restored.split(entry.token).join(entry.value);
+  }
+  for (const entry of maskMap.svgBlocks) {
+    restored = restored.split(entry.token).join(entry.value);
+  }
+  const missingStyles: string[] = [];
+  for (const entry of maskMap.styleBlocks) {
+    if (restored.includes(entry.token)) {
+      restored = restored.split(entry.token).join(entry.value);
+    } else {
+      missingStyles.push(entry.value);
+    }
+  }
+  if (missingStyles.length > 0) {
+    restored = `${missingStyles.join('\n')}\n${restored}`;
+  }
+  return restored;
+}
+
+function buildRewriteMessages(params: {
+  systemPrompt: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string;
+  protectedTokens: string[];
+  variationHint?: string;
+  avoidExamples?: string[];
+}) {
+  const hasHtml = params.bodyHtml.trim().length > 0;
   const tokenBlock =
-    protectedTokens.length > 0
-      ? `\nPROTECTED TOKENS & PLACEHOLDERS (MUST appear verbatim):\n${protectedTokens.map((t) => `- ${t}`).join('\n')}`
+    params.protectedTokens.length > 0
+      ? `\nPROTECTED TOKENS & PLACEHOLDERS (MUST appear verbatim):\n${params.protectedTokens.map((t) => `- ${t}`).join('\n')}`
       : '';
 
-  const diversityBlock = variationHint
-    ? `\nVariation Direction: ${variationHint}\nIMPORTANT: Meaningfully rephrase sentences, openings, and transitions so this reads fresh rather than copying the original word-for-word.`
+  const diversityBlock = params.variationHint
+    ? `\nVariation Direction: ${params.variationHint}\nIMPORTANT: Meaningfully rephrase sentences, openings, and transitions so this reads fresh rather than copying the original word-for-word.`
     : '';
 
   const avoidBlock =
-    avoidExamples && avoidExamples.length > 0
-      ? `\nPreviously written variants (do NOT repeat these openings/phrasings):\n${avoidExamples.map((ex, i) => `${i + 1}. ${ex}`).join('\n')}`
+    params.avoidExamples && params.avoidExamples.length > 0
+      ? `\nPreviously written variants (do NOT repeat these openings/phrasings):\n${params.avoidExamples.map((ex, i) => `${i + 1}. ${ex}`).join('\n')}`
       : '';
 
-  const userPrompt = `Rewrite the email subject and body below so the wording is fresh and natural while preserving the exact core insight, offer, numbers, dates, template {{variables}}, and links.${tokenBlock}${diversityBlock}${avoidBlock}
+  const userPrompt = hasHtml
+    ? `Rewrite the email subject and visible human-readable copy inside the HTML body below so the wording reads fresh and natural while preserving the exact core insight, offer, numbers, dates, template {{variables}}, links (href), images (src), inline styles, classes, and HTML layout structure.${tokenBlock}${diversityBlock}${avoidBlock}
+
+Rules for HTML rewriting:
+- Keep ALL HTML tags, attributes, href/src URLs, inline styles, layout tables, and {{variables}} intact; only rephrase the visible copy (headings, paragraphs, list items, link/button labels).
+- Keep any asset/style placeholder tokens (__BM_STYLE_...__, __BM_SVG_...__, __BM_DATA_...__) verbatim in place.
+- Return ONLY valid JSON with keys "subject" and "bodyHtml" (no markdown fences, no extra commentary; properly escape double quotes inside JSON strings).
+
+Original Subject:
+${params.subject}
+
+Original HTML Body:
+${params.bodyHtml}`
+    : `Rewrite the email subject and body below so the wording is fresh and natural while preserving the exact core insight, offer, numbers, dates, template {{variables}}, and links.${tokenBlock}${diversityBlock}${avoidBlock}
 
 Return ONLY valid JSON with keys "subject" and "body" (no markdown fences, no extra commentary).
 
 Original Subject:
-${subject}
+${params.subject}
 
 Original Body:
-${bodyText}`;
+${params.bodyText}`;
 
   return [
-    { role: 'system', content: systemPrompt },
+    { role: 'system', content: params.systemPrompt },
     { role: 'user', content: userPrompt },
   ];
 }
 
-function parseJsonRewrite(rawContent: string): { subject: string; body: string } | null {
+function extractLooseJsonRewrite(
+  candidate: string,
+  expectHtml: boolean
+): { subject: string; body: string; bodyHtml: string } | null {
+  const subjectMatch = candidate.match(/"subject"\s*:\s*"((?:\\.|[^"\\])*)"/i);
+  if (!subjectMatch) return null;
+
+  let subject: string;
+  try {
+    subject = JSON.parse(`"${subjectMatch[1]}"`).trim();
+  } catch {
+    subject = subjectMatch[1].replace(/\\"/g, '"').trim();
+  }
+
+  const keyPattern = expectHtml
+    ? /"(?:bodyHtml|body_html|html|body)"\s*:\s*"([\s\S]*)"\s*\}?\s*$/i
+    : /"(?:body|bodyText|body_text)"\s*:\s*"([\s\S]*)"\s*\}?\s*$/i;
+  const bodyMatch = candidate.match(keyPattern);
+  if (!bodyMatch) return null;
+
+  const rawBody = bodyMatch[1]
+    .replace(/\\"/g, '"')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, '\t')
+    .replace(/\\\\/g, '\\')
+    .trim();
+
+  if (!rawBody) return null;
+  if (expectHtml) {
+    return {
+      subject,
+      bodyHtml: rawBody,
+      body: htmlToPlainText(rawBody),
+    };
+  }
+  return {
+    subject,
+    body: rawBody,
+    bodyHtml: '',
+  };
+}
+
+function parseJsonRewrite(
+  rawContent: string,
+  expectHtml = false
+): { subject: string; body: string; bodyHtml: string } | null {
   const withoutThink = rawContent
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .trim();
@@ -84,25 +210,112 @@ function parseJsonRewrite(rawContent: string): { subject: string; body: string }
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : trimmed;
 
+  const mapParsed = (
+    parsed: Record<string, unknown>
+  ): { subject: string; body: string; bodyHtml: string } | null => {
+    if (typeof parsed.subject !== 'string') return null;
+    const subject = parsed.subject.trim();
+    if (expectHtml) {
+      const htmlField =
+        typeof parsed.bodyHtml === 'string'
+          ? parsed.bodyHtml
+          : typeof parsed.html === 'string'
+            ? parsed.html
+            : typeof parsed.body_html === 'string'
+              ? parsed.body_html
+              : typeof parsed.body === 'string'
+                ? parsed.body
+                : null;
+      if (!htmlField || !htmlField.trim()) return null;
+      const bodyHtml = htmlField.trim();
+      const bodyText =
+        typeof parsed.bodyText === 'string' && parsed.bodyText.trim()
+          ? parsed.bodyText.trim()
+          : htmlToPlainText(bodyHtml);
+      return { subject, body: bodyText, bodyHtml };
+    }
+    const textField =
+      typeof parsed.body === 'string'
+        ? parsed.body
+        : typeof parsed.bodyText === 'string'
+          ? parsed.bodyText
+          : null;
+    if (textField === null) return null;
+    return { subject, body: textField.trim(), bodyHtml: '' };
+  };
+
   try {
     const parsed = JSON.parse(candidate) as Record<string, unknown>;
-    if (typeof parsed.subject === 'string' && typeof parsed.body === 'string') {
-      return { subject: parsed.subject.trim(), body: parsed.body.trim() };
-    }
+    const mapped = mapParsed(parsed);
+    if (mapped) return mapped;
   } catch {
     const jsonMatch = candidate.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       try {
         const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
-        if (typeof parsed.subject === 'string' && typeof parsed.body === 'string') {
-          return { subject: parsed.subject.trim(), body: parsed.body.trim() };
-        }
+        const mapped = mapParsed(parsed);
+        if (mapped) return mapped;
       } catch {
-        return null;
+        return extractLooseJsonRewrite(jsonMatch[0], expectHtml);
       }
     }
   }
-  return null;
+  return extractLooseJsonRewrite(candidate, expectHtml);
+}
+
+function finalizeLlmRewrite(params: {
+  rawContent: string;
+  hasHtml: boolean;
+  maskMap: HtmlMaskMap | null;
+  protectedTokens: string[];
+  strictTokens: boolean;
+  providerLabel: string;
+  errorLabel: string;
+}): RewriteOutput {
+  const parsed = parseJsonRewrite(params.rawContent, params.hasHtml);
+  if (!parsed) {
+    throw new Error(
+      params.hasHtml
+        ? `${params.errorLabel} did not return valid JSON {subject, bodyHtml}`
+        : `${params.errorLabel} did not return valid JSON {subject, body}`
+    );
+  }
+
+  let finalHtml: string;
+  let finalText: string;
+
+  if (params.hasHtml) {
+    const rawHtmlCandidate = parsed.bodyHtml.trim();
+    const looksLikeHtml = /<[a-z][\s\S]*>/i.test(rawHtmlCandidate);
+    const sanitized = looksLikeHtml
+      ? sanitizeAiEmailHtml(rawHtmlCandidate).trim()
+      : textToCleanHtml(rawHtmlCandidate);
+    finalHtml = params.maskMap
+      ? unmaskHtmlHeavySegments(sanitized, params.maskMap).trim()
+      : sanitized;
+    finalText = htmlToPlainText(finalHtml) || parsed.body;
+  } else {
+    finalText = parsed.body;
+    finalHtml = textToCleanHtml(parsed.body);
+  }
+
+  if (params.strictTokens) {
+    const tokenCheck = verifyProtectedTokensIntact(
+      `${parsed.subject}\n${finalText}\n${finalHtml}`,
+      params.protectedTokens
+    );
+    if (!tokenCheck.ok) {
+      throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
+    }
+  }
+
+  return {
+    subject: parsed.subject,
+    bodyText: finalText,
+    bodyHtml: finalHtml,
+    providerLabel: params.providerLabel,
+    fallbackUsed: false,
+  };
 }
 
 export class NoneRewriteProvider implements AIRewriteProvider {
@@ -131,12 +344,15 @@ export class SpintaxRewriteProvider implements AIRewriteProvider {
   async rewrite(input: RewriteInput): Promise<RewriteOutput> {
     const subject = resolveSpintax(input.subject).trim();
     const html = resolveSpintax(input.bodyHtml).trim();
-    const textSource = input.bodyText.trim() || htmlToPlainText(html);
-    const text = resolveSpintax(textSource).trim();
+    const htmlHasSpintax = /(?<!\{)\{[^{}]*\|[^{}]*\}(?!\})/.test(input.bodyHtml);
+    const textSource =
+      html && (htmlHasSpintax || !input.bodyText.trim())
+        ? htmlToPlainText(html)
+        : resolveSpintax(input.bodyText).trim();
     return {
       subject,
-      bodyText: text,
-      bodyHtml: html || textToCleanHtml(text),
+      bodyText: textSource.trim(),
+      bodyHtml: html || textToCleanHtml(textSource),
       providerLabel: 'spintax',
       fallbackUsed: false,
     };
@@ -188,15 +404,18 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
   }
 
   async rewrite(input: RewriteInput): Promise<RewriteOutput> {
+    const hasHtml = input.bodyHtml.trim().length > 0;
+    const masked = hasHtml ? maskHtmlHeavySegments(input.bodyHtml.trim()) : null;
     const baseText = input.bodyText.trim() || htmlToPlainText(input.bodyHtml);
-    const messages = buildRewriteMessages(
-      this.config.systemPrompt,
-      input.subject,
-      baseText,
-      input.protectedTokens,
-      input.variationHint,
-      input.avoidExamples
-    );
+    const messages = buildRewriteMessages({
+      systemPrompt: this.config.systemPrompt,
+      subject: input.subject,
+      bodyText: baseText,
+      bodyHtml: masked?.maskedHtml ?? '',
+      protectedTokens: input.protectedTokens,
+      variationHint: input.variationHint,
+      avoidExamples: input.avoidExamples,
+    });
 
     const signal = input.signal
       ? AbortSignal.any([AbortSignal.timeout(120000), input.signal])
@@ -220,28 +439,15 @@ export class OllamaRewriteProvider implements AIRewriteProvider {
     }
 
     const data = (await res.json()) as { message?: { content?: string } };
-    const parsed = parseJsonRewrite(data.message?.content ?? '');
-    if (!parsed) {
-      throw new Error('Ollama response did not contain valid JSON {subject, body}');
-    }
-
-    if (input.strictTokens !== false) {
-      const tokenCheck = verifyProtectedTokensIntact(
-        `${parsed.subject}\n${parsed.body}`,
-        input.protectedTokens
-      );
-      if (!tokenCheck.ok) {
-        throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
-      }
-    }
-
-    return {
-      subject: parsed.subject,
-      bodyText: parsed.body,
-      bodyHtml: textToCleanHtml(parsed.body),
+    return finalizeLlmRewrite({
+      rawContent: data.message?.content ?? '',
+      hasHtml,
+      maskMap: masked?.maskMap ?? null,
+      protectedTokens: input.protectedTokens,
+      strictTokens: input.strictTokens !== false,
       providerLabel: `ollama:${this.config.model}`,
-      fallbackUsed: false,
-    };
+      errorLabel: 'Ollama response',
+    });
   }
 }
 
@@ -285,15 +491,18 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
   }
 
   async rewrite(input: RewriteInput): Promise<RewriteOutput> {
+    const hasHtml = input.bodyHtml.trim().length > 0;
+    const masked = hasHtml ? maskHtmlHeavySegments(input.bodyHtml.trim()) : null;
     const baseText = input.bodyText.trim() || htmlToPlainText(input.bodyHtml);
-    const messages = buildRewriteMessages(
-      this.config.systemPrompt,
-      input.subject,
-      baseText,
-      input.protectedTokens,
-      input.variationHint,
-      input.avoidExamples
-    );
+    const messages = buildRewriteMessages({
+      systemPrompt: this.config.systemPrompt,
+      subject: input.subject,
+      bodyText: baseText,
+      bodyHtml: masked?.maskedHtml ?? '',
+      protectedTokens: input.protectedTokens,
+      variationHint: input.variationHint,
+      avoidExamples: input.avoidExamples,
+    });
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.config.apiKey) {
@@ -311,7 +520,7 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
     };
 
     if (isNvidia) {
-      basePayload.max_tokens = 2048;
+      basePayload.max_tokens = hasHtml ? 4096 : 2048;
       if (/mistral-large-4/i.test(modelName)) {
         // Without explicit low reasoning effort, Mistral Large 4 defaults to heavy reasoning (>120s)
         basePayload.reasoning_effort = 'low';
@@ -342,7 +551,7 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
         model: modelName,
         messages,
         temperature: this.config.temperature,
-        max_tokens: 2048,
+        max_tokens: hasHtml ? 4096 : 2048,
       });
     }
 
@@ -354,28 +563,15 @@ export class OpenAICompatibleRewriteProvider implements AIRewriteProvider {
       choices?: Array<{ message?: { content?: string } }>;
     };
     const content = data.choices?.[0]?.message?.content ?? '';
-    const parsed = parseJsonRewrite(content);
-    if (!parsed) {
-      throw new Error('AI response did not return valid JSON {subject, body}');
-    }
-
-    if (input.strictTokens !== false) {
-      const tokenCheck = verifyProtectedTokensIntact(
-        `${parsed.subject}\n${parsed.body}`,
-        input.protectedTokens
-      );
-      if (!tokenCheck.ok) {
-        throw new Error(`AI dropped protected token(s): ${tokenCheck.missing.join(', ')}`);
-      }
-    }
-
-    return {
-      subject: parsed.subject,
-      bodyText: parsed.body,
-      bodyHtml: textToCleanHtml(parsed.body),
+    return finalizeLlmRewrite({
+      rawContent: content,
+      hasHtml,
+      maskMap: masked?.maskMap ?? null,
+      protectedTokens: input.protectedTokens,
+      strictTokens: input.strictTokens !== false,
       providerLabel: `${this.config.providerName || 'openai-compatible'}:${this.config.model}`,
-      fallbackUsed: false,
-    };
+      errorLabel: 'AI response',
+    });
   }
 }
 
@@ -445,19 +641,21 @@ export async function generateVariantPool(params: {
     );
   }
 
-  const baseText =
-    params.bodyTextTemplate.trim() || htmlToPlainText(params.bodyHtmlTemplate);
-  const baseSubject = params.subjectTemplate.trim();
   const baseHtml = params.bodyHtmlTemplate.trim();
+  const hasHtml = baseHtml.length > 0;
+  const baseText = hasHtml
+    ? htmlToPlainText(baseHtml) || params.bodyTextTemplate.trim()
+    : params.bodyTextTemplate.trim();
+  const baseSubject = params.subjectTemplate.trim();
 
-  if (!baseSubject || !baseText) {
+  if (!baseSubject || (!baseText && !baseHtml)) {
     throw new Error('Write or upload a Subject and Email Body before generating variants.');
   }
 
-  const placeholders = extractRawPlaceholders(`${baseSubject}\n${baseText}`);
+  const placeholders = extractRawPlaceholders(`${baseSubject}\n${baseText}\n${baseHtml}`);
   const promptProtectedTokens = Array.from(
     new Set([
-      ...collectProtectedTokens(baseSubject, baseText, params.protectedTokens),
+      ...collectProtectedTokens(baseSubject, baseText, params.protectedTokens, baseHtml),
       ...placeholders,
     ])
   );
@@ -552,10 +750,7 @@ export async function generateVariantPool(params: {
       id: crypto.randomUUID(),
       subject: bestRewrite.subject,
       bodyText: bestRewrite.bodyText,
-      bodyHtml:
-        effectiveMode === 'spintax' && bestRewrite.bodyHtml
-          ? bestRewrite.bodyHtml
-          : '',
+      bodyHtml: hasHtml ? bestRewrite.bodyHtml : '',
       approved: bestWarnings.length === 0,
       source: bestRewrite.providerLabel,
       validationWarnings: bestWarnings,
@@ -671,7 +866,8 @@ export async function prepareEmailContent(params: {
   const effectiveTokens = collectProtectedTokens(
     interpolatedSubject,
     interpolatedText,
-    params.protectedTokens
+    params.protectedTokens,
+    interpolatedHtml
   );
 
   const provider = createAIProvider(params.aiMode, params.aiConfig);
