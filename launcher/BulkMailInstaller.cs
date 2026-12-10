@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -11,6 +12,8 @@ namespace BulkMailInstaller
 {
     public class SetupForm : Form
     {
+        private readonly string _targetVersion;
+        private Label _titleLbl;
         private TextBox _pathBox;
         private Button _browseBtn;
         private CheckBox _desktopChk;
@@ -24,30 +27,31 @@ namespace BulkMailInstaller
 
         public SetupForm()
         {
-            Text = "BulkMail Studio Setup";
-            Width = 500;
-            Height = 365;
+            _targetVersion = GetBundledVersion();
+            Text = "BulkMail Studio v" + _targetVersion + " — Installer & Updater";
+            Width = 510;
+            Height = 372;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Segoe UI", 9.5f);
 
-            Label title = new Label();
-            title.Text = "BulkMail Studio — All-in-One Installer";
-            title.Font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
-            title.ForeColor = Color.FromArgb(30, 41, 59);
-            title.SetBounds(20, 16, 445, 28);
-            Controls.Add(title);
+            _titleLbl = new Label();
+            _titleLbl.Text = "BulkMail Studio v" + _targetVersion + " — Installer";
+            _titleLbl.Font = new Font("Segoe UI", 12.5f, FontStyle.Bold);
+            _titleLbl.ForeColor = Color.FromArgb(30, 41, 59);
+            _titleLbl.SetBounds(20, 16, 455, 28);
+            Controls.Add(_titleLbl);
 
             Label sub = new Label();
-            sub.Text = "Installs BulkMail Studio with bundled Node.js runtime (no external setup needed).";
+            sub.Text = "Installs or updates BulkMail Studio with bundled Node.js (preserves data\\ & settings).";
             sub.ForeColor = Color.FromArgb(71, 85, 105);
-            sub.SetBounds(20, 46, 445, 20);
+            sub.SetBounds(20, 46, 455, 20);
             Controls.Add(sub);
 
             Label pathLbl = new Label();
-            pathLbl.Text = "Install Folder:";
-            pathLbl.SetBounds(20, 78, 120, 20);
+            pathLbl.Text = "Install / Update Folder:";
+            pathLbl.SetBounds(20, 78, 160, 20);
             Controls.Add(pathLbl);
 
             string defaultDir = Path.Combine(
@@ -57,12 +61,13 @@ namespace BulkMailInstaller
 
             _pathBox = new TextBox();
             _pathBox.Text = defaultDir;
-            _pathBox.SetBounds(20, 100, 355, 26);
+            _pathBox.SetBounds(20, 100, 365, 26);
+            _pathBox.TextChanged += delegate { RefreshModeForTarget(); };
             Controls.Add(_pathBox);
 
             _browseBtn = new Button();
             _browseBtn.Text = "Browse...";
-            _browseBtn.SetBounds(382, 99, 85, 27);
+            _browseBtn.SetBounds(392, 99, 85, 27);
             _browseBtn.Click += delegate
             {
                 using (FolderBrowserDialog fbd = new FolderBrowserDialog())
@@ -106,31 +111,146 @@ namespace BulkMailInstaller
             Controls.Add(_launchChk);
 
             _progress = new ProgressBar();
-            _progress.SetBounds(20, 250, 447, 18);
+            _progress.SetBounds(20, 250, 457, 18);
             _progress.Minimum = 0;
             _progress.Maximum = 100;
             Controls.Add(_progress);
 
             _statusLbl = new Label();
-            _statusLbl.Text = "Ready to install. Existing data\\ and uploads\\ are preserved on upgrade.";
+            _statusLbl.Text = "";
             _statusLbl.ForeColor = Color.FromArgb(71, 85, 105);
-            _statusLbl.SetBounds(20, 273, 447, 18);
+            _statusLbl.SetBounds(20, 273, 457, 20);
             Controls.Add(_statusLbl);
 
             _installBtn = new Button();
-            _installBtn.Text = "Install";
+            _installBtn.Text = "Install v" + _targetVersion;
             _installBtn.BackColor = Color.FromArgb(79, 70, 229);
             _installBtn.ForeColor = Color.White;
             _installBtn.FlatStyle = FlatStyle.Flat;
-            _installBtn.SetBounds(275, 297, 92, 28);
+            _installBtn.SetBounds(265, 299, 112, 28);
             _installBtn.Click += OnInstallClick;
             Controls.Add(_installBtn);
 
             _cancelBtn = new Button();
             _cancelBtn.Text = "Close";
-            _cancelBtn.SetBounds(375, 297, 92, 28);
+            _cancelBtn.SetBounds(385, 299, 92, 28);
             _cancelBtn.Click += delegate { Close(); };
             Controls.Add(_cancelBtn);
+
+            RefreshModeForTarget();
+        }
+
+        private static string GetBundledVersion()
+        {
+            try
+            {
+                object[] attrs = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false);
+                if (attrs.Length > 0)
+                {
+                    string v = ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
+                    if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+                }
+            }
+            catch
+            {
+                // Ignore attribute reflection failure
+            }
+            return "0.3.0";
+        }
+
+        private static string DetectInstalledVersion(string targetDir, out bool hasExistingInstall)
+        {
+            hasExistingInstall = false;
+            if (string.IsNullOrWhiteSpace(targetDir) || !Directory.Exists(targetDir)) return null;
+
+            hasExistingInstall =
+                File.Exists(Path.Combine(targetDir, "BulkMailStudio.exe")) ||
+                Directory.Exists(Path.Combine(targetDir, "dist"));
+
+            try
+            {
+                string vFile = Path.Combine(targetDir, "version.txt");
+                if (File.Exists(vFile))
+                {
+                    string v = File.ReadAllText(vFile).Trim();
+                    if (!string.IsNullOrEmpty(v))
+                    {
+                        hasExistingInstall = true;
+                        return v;
+                    }
+                }
+                string pkgPath = Path.Combine(targetDir, "package.json");
+                if (File.Exists(pkgPath))
+                {
+                    string raw = File.ReadAllText(pkgPath);
+                    Match m = Regex.Match(raw, "\"version\"\\s*:\\s*\"([^\"]+)\"");
+                    if (m.Success)
+                    {
+                        hasExistingInstall = true;
+                        return m.Groups[1].Value.Trim();
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable files
+            }
+            return null;
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            try
+            {
+                Version va = new Version(Regex.Replace(a ?? "0.0.0", "[^0-9.].*$", ""));
+                Version vb = new Version(Regex.Replace(b ?? "0.0.0", "[^0-9.].*$", ""));
+                return va.CompareTo(vb);
+            }
+            catch
+            {
+                return string.Compare(a ?? "", b ?? "", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private void RefreshModeForTarget()
+        {
+            if (!_installBtn.Enabled) return;
+            string targetDir = (_pathBox.Text ?? "").Trim();
+            bool hasExisting;
+            string installed = DetectInstalledVersion(targetDir, out hasExisting);
+
+            if (!hasExisting)
+            {
+                _titleLbl.Text = "BulkMail Studio v" + _targetVersion + " — Installer";
+                _installBtn.Text = "Install v" + _targetVersion;
+                _statusLbl.Text = "Ready to install v" + _targetVersion + ". Existing data\\ and uploads\\ are preserved.";
+                return;
+            }
+
+            _titleLbl.Text = "BulkMail Studio v" + _targetVersion + " — Updater";
+            if (string.IsNullOrEmpty(installed))
+            {
+                _installBtn.Text = "Update to v" + _targetVersion;
+                _statusLbl.Text = "Existing installation detected — will update cleanly (data\\ preserved).";
+                return;
+            }
+
+            int cmp = CompareVersions(installed, _targetVersion);
+            if (cmp < 0)
+            {
+                _installBtn.Text = "Update to v" + _targetVersion;
+                _statusLbl.Text = "Update available: v" + installed + " -> v" + _targetVersion + " (data\\ & settings preserved).";
+            }
+            else if (cmp == 0)
+            {
+                _installBtn.Text = "Reinstall v" + _targetVersion;
+                _statusLbl.Text = "v" + _targetVersion + " is already installed (reinstall preserves data\\ & settings).";
+            }
+            else
+            {
+                _installBtn.Text = "Install v" + _targetVersion;
+                _statusLbl.Text = "Newer v" + installed + " detected here — continuing switches to v" + _targetVersion + ".";
+            }
         }
 
         private void OnInstallClick(object sender, EventArgs e)
@@ -193,13 +313,23 @@ namespace BulkMailInstaller
 
         private void RunInstall(string targetDir, bool mkDesktop, bool mkStartMenu, bool mkStartup, bool launchAfter)
         {
+            bool wasUpgrade;
+            string previousVersion = DetectInstalledVersion(targetDir, out wasUpgrade);
+
             UpdateStatus("Stopping any previous BulkMail Studio instance...", 5);
             StopProcessesInTarget(targetDir);
 
             Directory.CreateDirectory(targetDir);
             string baseFull = Path.GetFullPath(targetDir).TrimEnd('\\') + "\\";
 
-            UpdateStatus("Extracting BulkMail Studio & Node.js runtime...", 12);
+            if (wasUpgrade)
+            {
+                UpdateStatus("Cleaning old runtime bundles before updating to v" + _targetVersion + "...", 9);
+                SafeDeleteDirectory(Path.Combine(targetDir, "dist"));
+                SafeDeleteDirectory(Path.Combine(targetDir, "node_modules"));
+            }
+
+            UpdateStatus("Extracting BulkMail Studio v" + _targetVersion + " & Node.js runtime...", 12);
             using (Stream resStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("BulkMailPayload.zip"))
             {
                 if (resStream == null)
@@ -255,6 +385,15 @@ namespace BulkMailInstaller
                 }
             }
 
+            try
+            {
+                File.WriteAllText(Path.Combine(targetDir, "version.txt"), _targetVersion + Environment.NewLine);
+            }
+            catch
+            {
+                // Ignore version marker write error
+            }
+
             UpdateStatus("Creating uninstaller & shortcuts...", 90);
             string exePath = Path.Combine(targetDir, "BulkMailStudio.exe");
             string uninstallBat = Path.Combine(targetDir, "Uninstall-BulkMailStudio.bat");
@@ -297,7 +436,12 @@ namespace BulkMailInstaller
                 );
             }
 
-            UpdateStatus("Installed successfully to " + targetDir, 100);
+            UpdateStatus(
+                wasUpgrade
+                    ? "Updated to v" + _targetVersion + " in " + targetDir
+                    : "Installed v" + _targetVersion + " to " + targetDir,
+                100
+            );
 
             if (launchAfter && File.Exists(exePath))
             {
@@ -307,18 +451,56 @@ namespace BulkMailInstaller
                 Process.Start(launchPsi);
             }
 
+            string summaryMsg;
+            string summaryTitle;
+            if (wasUpgrade && !string.IsNullOrEmpty(previousVersion) && previousVersion != _targetVersion)
+            {
+                summaryTitle = "Update Complete";
+                summaryMsg =
+                    "Updated BulkMail Studio from v" + previousVersion + " to v" + _targetVersion + " in:\n" + targetDir +
+                    "\n\nYour data\\, uploads\\, and BulkMailStudio.ini settings were preserved.";
+            }
+            else if (wasUpgrade)
+            {
+                summaryTitle = "Update / Reinstall Complete";
+                summaryMsg =
+                    "BulkMail Studio v" + _targetVersion + " was updated cleanly in:\n" + targetDir +
+                    "\n\nYour data\\, uploads\\, and BulkMailStudio.ini settings were preserved.";
+            }
+            else
+            {
+                summaryTitle = "Installation Complete";
+                summaryMsg =
+                    "BulkMail Studio v" + _targetVersion + " was installed cleanly to:\n" + targetDir +
+                    (mkStartup ? "\n\nBackground auto-start shortcut added to Windows Startup." : "");
+            }
+
             Invoke((MethodInvoker)delegate
             {
                 MessageBox.Show(
                     this,
-                    "BulkMail Studio was installed cleanly to:\n" + targetDir +
-                    (mkStartup ? "\n\nBackground auto-start shortcut added to Windows Startup." : ""),
-                    "Installation Complete",
+                    summaryMsg,
+                    summaryTitle,
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information
                 );
                 Close();
             });
+        }
+
+        private static void SafeDeleteDirectory(string dirPath)
+        {
+            try
+            {
+                if (Directory.Exists(dirPath))
+                {
+                    Directory.Delete(dirPath, true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of stale files before extraction
+            }
         }
 
         private static void StopProcessesInTarget(string targetDir)

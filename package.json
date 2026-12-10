@@ -1,6 +1,6 @@
 {
   "name": "bulkmail-studio",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "description": "Free LAN-ready bulk email web app with multi-sender rotation, Excel/DOCX uploads, and pluggable AI rewriting.",
@@ -10,7 +10,7 @@
     "dev:client": "vite --host 0.0.0.0",
     "build:server": "tsc -p tsconfig.server.json",
     "build:client": "vite build",
-    "build:exe": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /out:BulkMailStudio.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll launcher\\BulkMailStudio.cs",
+    "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\build-exe.ps1",
     "build:installer": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\build-release.ps1",
     "build": "npm run build:server && npm run build:client",
     "start": "node dist/server/index.js",

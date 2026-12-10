@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -270,11 +271,39 @@ namespace BulkMailLauncher
             }
         }
 
+        private static string GetAppVersion()
+        {
+            try
+            {
+                object[] attrs = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyInformationalVersionAttribute), false);
+                if (attrs.Length > 0)
+                {
+                    string v = ((AssemblyInformationalVersionAttribute)attrs[0]).InformationalVersion;
+                    if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+                }
+                if (!string.IsNullOrEmpty(_appDir))
+                {
+                    string vFile = Path.Combine(_appDir, "version.txt");
+                    if (File.Exists(vFile))
+                    {
+                        string v = File.ReadAllText(vFile).Trim();
+                        if (!string.IsNullOrEmpty(v)) return v;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore version lookup failures
+            }
+            return "0.3.0";
+        }
+
         private static void BuildTrayIcon()
         {
+            string ver = GetAppVersion();
             ContextMenu menu = new ContextMenu();
 
-            MenuItem titleItem = new MenuItem("BulkMail Studio (Port " + _port + ")");
+            MenuItem titleItem = new MenuItem("BulkMail Studio v" + ver + " (Port " + _port + ")");
             titleItem.Enabled = false;
             menu.MenuItems.Add(titleItem);
             menu.MenuItems.Add("-");
@@ -340,7 +369,8 @@ namespace BulkMailLauncher
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = CreateEnvelopeIcon();
-            _trayIcon.Text = "BulkMail Studio — Running on :" + _port;
+            string trayTip = "BulkMail Studio v" + ver + " (:" + _port + ")";
+            _trayIcon.Text = trayTip.Length > 63 ? trayTip.Substring(0, 63) : trayTip;
             _trayIcon.ContextMenu = menu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate { OpenUrl("http://localhost:" + _port); };

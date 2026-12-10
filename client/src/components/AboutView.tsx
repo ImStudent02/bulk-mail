@@ -15,6 +15,8 @@ import {
   XCircle,
 } from 'lucide-react';
 
+declare const __APP_VERSION__: string | undefined;
+
 interface AboutViewProps {
   onGoCompose: () => void;
   onGoSenders: () => void;
@@ -77,9 +79,14 @@ export const AboutView: React.FC<AboutViewProps> = ({
       <section className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-slate-50 p-5 shadow-sm sm:p-6">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-3 py-1 text-xs font-bold text-indigo-800">
-              <BookOpen className="h-3.5 w-3.5" />
-              User Guide & Best Practices
+            <div className="inline-flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-3 py-1 text-xs font-bold text-indigo-800">
+                <BookOpen className="h-3.5 w-3.5" />
+                User Guide &amp; Best Practices
+              </span>
+              <span className="rounded-full border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-600">
+                v{typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.3.0'}
+              </span>
             </div>
             <h1 className="mt-2.5 text-xl font-extrabold text-slate-900 sm:text-2xl">
               About BulkMail Studio

@@ -61,8 +61,28 @@ function parseIdParam(raw: unknown): number | null {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
+function readAppVersion(): string {
+  const candidates = [
+    path.resolve(process.cwd(), 'package.json'),
+    path.resolve(__dirname, '..', '..', 'package.json'),
+    path.resolve(__dirname, '..', 'package.json'),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { version?: string };
+        if (parsed.version) return parsed.version;
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+  }
+  return '0.3.0';
+}
+
 export function createApp(deps: AppDependencies): Express {
   const { db, transport, worker, port } = deps;
+  const appVersion = readAppVersion();
   const uploadsDir = deps.uploadsDir || path.resolve(process.cwd(), 'uploads');
   const llamaManager = deps.llamaManager ?? new LocalLlamaManager();
   const sessionSecret = db.getOrCreateSessionSecret();
@@ -81,7 +101,7 @@ export function createApp(deps: AppDependencies): Express {
   // -------------------- Auth & Health (Always reachable) --------------------
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, timestamp: new Date().toISOString() });
+    res.json({ ok: true, version: appVersion, timestamp: new Date().toISOString() });
   });
 
   app.get('/api/auth/status', (req, res) => {
