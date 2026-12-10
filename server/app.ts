@@ -27,7 +27,7 @@ import {
   verifySessionToken,
 } from './auth';
 import { AppDatabase, InternalSenderRecord } from './db';
-import { checkSenderDomainDns } from './deliverability/dnsCheck';
+import { checkSenderDomainDns, verifyEmailDomainsMx } from './deliverability/dnsCheck';
 import { syncSenderImapInbox } from './deliverability/imapSync';
 import {
   removeUnreferencedAttachments,
@@ -660,6 +660,38 @@ export function createApp(deps: AppDependencies): Express {
     } catch {
       res.status(409).json({
         error: 'Cannot delete this list because a campaign references it. Delete the campaign first.',
+      });
+    }
+  });
+
+  app.post('/api/lists/:id/verify-domains', async (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    const existing = db.getRecipientList(id);
+    if (!existing) {
+      res.status(404).json({ error: 'List not found' });
+      return;
+    }
+
+    try {
+      const recipients = db.getRecipientsByList(id, 50000);
+      const validEmails = recipients.filter((r) => r.isValid).map((r) => r.email);
+      const mxResult = await verifyEmailDomainsMx(validEmails);
+      const updated = db.markDeadDomainsInvalid(id, mxResult.deadDomains)!;
+      res.json({
+        list: updated.list,
+        checkedDomains: mxResult.checkedDomains,
+        deadDomainCount: mxResult.deadDomains.size,
+        deadRecipientCount: updated.deadRecipients.length,
+        timeoutDomains: mxResult.timeoutDomains,
+        deadRecipients: updated.deadRecipients,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Domain verification failed',
       });
     }
   });

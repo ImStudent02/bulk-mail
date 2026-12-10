@@ -357,6 +357,20 @@ export interface ImapSyncResult {
   message: string;
 }
 
+export interface DomainVerifySummary {
+  list: RecipientListSummary;
+  checkedDomains: number;
+  deadDomainCount: number;
+  deadRecipientCount: number;
+  timeoutDomains: number;
+  deadRecipients: Array<{
+    id: number;
+    email: string;
+    domain: string;
+    reason: string;
+  }>;
+}
+
 export interface AuthStatusDTO {
   passcodeEnabled: boolean;
   authenticated: boolean;

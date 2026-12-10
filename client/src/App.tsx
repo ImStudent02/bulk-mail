@@ -505,6 +505,7 @@ export const App: React.FC = () => {
                 <ListsView
                   lists={lists}
                   suppressions={suppressions}
+                  senders={senders}
                   onRefresh={refreshAll}
                   onToast={showToast}
                 />

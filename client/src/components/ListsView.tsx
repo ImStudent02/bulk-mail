@@ -6,7 +6,9 @@ import {
   Edit3,
   Eye,
   FileSpreadsheet,
+  Globe,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -17,6 +19,7 @@ import type {
   ParsedListPreview,
   RecipientListSummary,
   RecipientRow,
+  SenderDTO,
   SuppressionDTO,
 } from '../../../shared/types';
 import { api } from '../api';
@@ -24,6 +27,7 @@ import { api } from '../api';
 interface ListsViewProps {
   lists: RecipientListSummary[];
   suppressions: SuppressionDTO[];
+  senders?: SenderDTO[];
   onRefresh: () => Promise<void>;
   onToast: (msg: string, type?: 'success' | 'error') => void;
 }
@@ -31,6 +35,7 @@ interface ListsViewProps {
 export const ListsView: React.FC<ListsViewProps> = ({
   lists,
   suppressions,
+  senders = [],
   onRefresh,
   onToast,
 }) => {
@@ -60,6 +65,8 @@ export const ListsView: React.FC<ListsViewProps> = ({
   );
   const [lastSelectedRecipientId, setLastSelectedRecipientId] = useState<number | null>(null);
   const [bulkRecipientBusy, setBulkRecipientBusy] = useState(false);
+  const [verifyingDomains, setVerifyingDomains] = useState(false);
+  const [domainCheckNote, setDomainCheckNote] = useState<string | null>(null);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
   const [newSuppressReason, setNewSuppressReason] = useState('manual');
@@ -67,6 +74,12 @@ export const ListsView: React.FC<ListsViewProps> = ({
     () => new Set()
   );
   const [bulkSuppressionBusy, setBulkSuppressionBusy] = useState(false);
+  const [syncingInboxBounces, setSyncingInboxBounces] = useState(false);
+
+  const imapSenders = useMemo(
+    () => senders.filter((s) => Boolean(s.imapHost && s.imapHost.trim())),
+    [senders]
+  );
 
   const buildFormData = (overrides?: {
     sheet?: string;
@@ -171,6 +184,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
       setEditingRecipientId(null);
       setSelectedRecipientIds(new Set());
       setLastSelectedRecipientId(null);
+      setDomainCheckNote(null);
       setInspectingList(res);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to load list', 'error');
@@ -228,7 +242,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
   const selectedSuppressibleEmails = useMemo(
     () =>
       selectedRecipientRows
-        .filter((r) => r.isValid && !r.isSuppressed)
+        .filter((r) => Boolean(r.email) && !r.isSuppressed)
         .map((r) => r.email),
     [selectedRecipientRows]
   );
@@ -435,6 +449,66 @@ export const ListsView: React.FC<ListsViewProps> = ({
       onToast(err instanceof Error ? err.message : 'Bulk suppress failed', 'error');
     } finally {
       setBulkRecipientBusy(false);
+    }
+  };
+
+  const handleVerifyDomains = async (listId: number) => {
+    setVerifyingDomains(true);
+    try {
+      const res = await api.verifyListDomains(listId);
+      const reloaded = await api.getListRecipients(listId, 10000);
+      setInspectingList(reloaded);
+      await onRefresh();
+
+      const msg =
+        res.deadRecipientCount > 0
+          ? `Checked ${res.checkedDomains} unique domain(s): flagged ${res.deadRecipientCount} address(es) on ${res.deadDomainCount} dead/NXDOMAIN domain(s) as invalid${res.timeoutDomains > 0 ? ` (${res.timeoutDomains} timed out)` : ''}.`
+          : `Checked ${res.checkedDomains} unique domain(s): no dead domains found${res.timeoutDomains > 0 ? ` (${res.timeoutDomains} timed out and kept valid)` : ''}.`;
+      setDomainCheckNote(msg);
+
+      if (res.deadRecipients.length > 0) {
+        setSelectedRecipientIds(new Set(res.deadRecipients.map((d) => d.id)));
+        setInspectFilter('invalid');
+      }
+      onToast(msg, res.deadRecipientCount > 0 ? 'error' : 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Domain verification failed', 'error');
+    } finally {
+      setVerifyingDomains(false);
+    }
+  };
+
+  const handleSyncAllInboxBounces = async () => {
+    if (imapSenders.length === 0) {
+      onToast('No sender account has IMAP configured. Edit your Gmail/SMTP sender and verify IMAP Host.', 'error');
+      return;
+    }
+    setSyncingInboxBounces(true);
+    let totalChecked = 0;
+    let totalBounces = 0;
+    let totalUnsubs = 0;
+    const errors: string[] = [];
+
+    try {
+      for (const s of imapSenders) {
+        const res = await api.syncSenderImap(s.id);
+        totalChecked += res.checkedMessages;
+        totalBounces += res.bouncesAdded;
+        totalUnsubs += res.unsubscribesAdded;
+        if (!res.ok) errors.push(`${s.email}: ${res.message}`);
+      }
+      await onRefresh();
+      if (errors.length > 0 && totalChecked === 0) {
+        onToast(errors[0], 'error');
+      } else {
+        onToast(
+          `Checked ${totalChecked} recent inbox email(s): added ${totalBounces} bounce(s) and ${totalUnsubs} unsubscribe(s).`
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Inbox bounce sync failed', 'error');
+    } finally {
+      setSyncingInboxBounces(false);
     }
   };
 
@@ -806,13 +880,30 @@ export const ListsView: React.FC<ListsViewProps> = ({
         </div>
       ) : (
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-          <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
-            <Ban className="h-5 w-5 text-rose-600" />
-            Suppression / Unsubscribe List
-          </h2>
-          <p className="mt-1 text-sm text-slate-600">
-            Any email here is automatically skipped across all campaigns.
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-bold text-slate-900">
+                <Ban className="h-5 w-5 text-rose-600" />
+                Suppression / Unsubscribe List
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Any email here is automatically skipped across all campaigns.
+              </p>
+            </div>
+            {imapSenders.length > 0 && (
+              <button
+                type="button"
+                disabled={syncingInboxBounces}
+                onClick={() => void handleSyncAllInboxBounces()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingInboxBounces ? 'animate-spin' : ''}`} />
+                {syncingInboxBounces
+                  ? 'Scanning Inbox...'
+                  : `Sync Bounces from Inbox (${imapSenders.length})`}
+              </button>
+            )}
+          </div>
 
           <form
             onSubmit={handleAddSuppression}
@@ -944,22 +1035,47 @@ export const ListsView: React.FC<ListsViewProps> = ({
       {inspectingList && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center sm:p-4">
           <div className="flex max-h-[88vh] w-full flex-col overflow-hidden rounded-t-2xl bg-white shadow-xl sm:max-w-3xl sm:rounded-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
               <div>
                 <h3 className="font-bold text-slate-900">{inspectingList.list.name}</h3>
                 <p className="text-xs text-slate-500">
                   {inspectingList.list.validCount} valid of {inspectingList.list.totalCount}{' '}
-                  saved rows — edit OCR typos or remove bad rows inline
+                  saved rows — edit OCR typos, verify domains, or remove bad rows
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setInspectingList(null)}
-                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-5 w-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={verifyingDomains}
+                  onClick={() => void handleVerifyDomains(inspectingList.list.id)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                  title="Check unique recipient domains for missing MX / NXDOMAIN records"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  {verifyingDomains ? 'Checking MX...' : 'Check Domains (MX)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspectingList(null)}
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
             </div>
+
+            {domainCheckNote && (
+              <div className="flex items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/70 px-5 py-2 text-xs text-indigo-950">
+                <span>{domainCheckNote}</span>
+                <button
+                  type="button"
+                  onClick={() => setDomainCheckNote(null)}
+                  className="rounded p-0.5 text-indigo-700 hover:bg-indigo-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-5 py-2.5">
               <div className="inline-flex rounded-lg bg-slate-200/70 p-0.5 text-xs font-semibold">

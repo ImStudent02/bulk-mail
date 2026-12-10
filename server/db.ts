@@ -248,6 +248,9 @@ export class AppDatabase {
     }
 
     // Safe schema migration for existing SQLite databases
+    this.ensureColumns('recipients', [
+      ['invalid_reason', "TEXT NOT NULL DEFAULT ''"],
+    ]);
     this.ensureColumns('senders', [
       ['warmup_enabled', 'INTEGER NOT NULL DEFAULT 0'],
       ['warmup_start_date', 'TEXT'],
@@ -731,6 +734,7 @@ export class AppDatabase {
     return rows.map((r) => {
       const email = String(r.email);
       const valid = Boolean(r.is_valid);
+      const invalidReason = String(r.invalid_reason ?? '').trim();
       const issue = valid ? detectEmailQualityIssue(email) : null;
       return {
         id: Number(r.id),
@@ -744,7 +748,9 @@ export class AppDatabase {
               qualityWarning: issue.qualityWarning,
               suggestedEmail: issue.suggestedEmail,
             }
-          : {}),
+          : !valid && invalidReason
+            ? { qualityWarning: invalidReason }
+            : {}),
       };
     });
   }
@@ -813,7 +819,7 @@ export class AppDatabase {
 
     this.db
       .prepare(
-        'UPDATE recipients SET email = ?, name = ?, variables_json = ?, is_valid = ? WHERE id = ? AND list_id = ?'
+        "UPDATE recipients SET email = ?, name = ?, variables_json = ?, is_valid = ?, invalid_reason = '' WHERE id = ? AND list_id = ?"
       )
       .run(nextEmail, nextName, JSON.stringify(vars), valid ? 1 : 0, recipientId, listId);
 
@@ -945,6 +951,73 @@ export class AppDatabase {
       const list = this.recomputeRecipientListCounts(listId)!;
       this.db.exec('COMMIT');
       return { list, updated, skippedDuplicates };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  public markDeadDomainsInvalid(
+    listId: number,
+    deadDomains: Map<string, string>
+  ): {
+    list: RecipientListSummary;
+    deadRecipients: Array<{ id: number; email: string; domain: string; reason: string }>;
+  } | null {
+    const existingList = this.getRecipientList(listId);
+    if (!existingList) return null;
+
+    if (deadDomains.size === 0) {
+      return { list: existingList, deadRecipients: [] };
+    }
+
+    const rows = this.db
+      .prepare('SELECT id, email FROM recipients WHERE list_id = ? AND is_valid = 1')
+      .all(listId) as Array<{ id: number; email: string }>;
+
+    const matched: Array<{ id: number; email: string; domain: string; reason: string }> = [];
+    for (const r of rows) {
+      const email = String(r.email);
+      const atIdx = email.lastIndexOf('@');
+      const domain = (atIdx >= 0 ? email.slice(atIdx + 1) : '').trim().toLowerCase();
+      const reason = deadDomains.get(domain);
+      if (reason) {
+        matched.push({ id: Number(r.id), email, domain, reason });
+      }
+    }
+
+    if (matched.length === 0) {
+      return { list: existingList, deadRecipients: [] };
+    }
+
+    const affectedCampaigns = this.db
+      .prepare("SELECT id FROM campaigns WHERE list_id = ? AND status IN ('draft', 'scheduled')")
+      .all(listId) as Array<{ id: number }>;
+
+    this.db.exec('BEGIN');
+    try {
+      const updateRecStmt = this.db.prepare(
+        'UPDATE recipients SET is_valid = 0, invalid_reason = ? WHERE id = ? AND list_id = ?'
+      );
+      const updateJobStmt = this.db.prepare(
+        `UPDATE campaign_jobs
+         SET status = 'skipped', error_message = ?
+         WHERE campaign_id = ? AND recipient_id = ? AND status = 'pending'`
+      );
+
+      for (const item of matched) {
+        updateRecStmt.run(item.reason, item.id, listId);
+        for (const c of affectedCampaigns) {
+          updateJobStmt.run(item.reason, c.id, item.id);
+        }
+      }
+
+      for (const c of affectedCampaigns) {
+        this.recomputeCampaignProgress(c.id);
+      }
+      const list = this.recomputeRecipientListCounts(listId)!;
+      this.db.exec('COMMIT');
+      return { list, deadRecipients: matched };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;

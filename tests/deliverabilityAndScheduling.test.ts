@@ -3,6 +3,7 @@ import test from 'node:test';
 import { createApp } from '../server/app';
 import { AppDatabase, computeEffectiveDailyLimit, InternalSenderRecord } from '../server/db';
 import { classifyImapMessage } from '../server/deliverability/imapSync';
+import { verifyEmailDomainsMx } from '../server/deliverability/dnsCheck';
 import { MailTransport, OutgoingEmailMessage } from '../server/mailer/smtpMailer';
 import { CampaignWorker, isWithinSendWindow } from '../server/worker/campaignWorker';
 import { lintCampaignContent } from '../shared/contentLint';
@@ -288,6 +289,123 @@ test('enforces passcode auth, generates QR SVG, promotes scheduled campaigns, an
   } finally {
     worker.stop();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    db.close();
+  }
+});
+
+test('detects Gmail threaded Address not found / NXDOMAIN bounce without false positives on Message-IDs', () => {
+  const gmailBounce = classifyImapMessage({
+    fromAddress: 'mailer-daemon@googlemail.com',
+    subject: 'Re: વિદ્યાર્થીઓ માટે નાટ્ય કાર્યક્રમ, સ્પોન્સરશિપના વિકલ્પ સાથે!',
+    bodyText: [
+      'Message-ID: <CAxYz123@mail.gmail.com>',
+      'References: <CAM99@mx.google.com>',
+      '',
+      'Address not found',
+      "Your message wasn't delivered to deannursingedu@cushahnursing.org because the domain cushahnursing.org couldn't be found.",
+      'DNS Error: DNS type \'mx\' lookup of cushahnursing.org responded with code NXDOMAIN',
+      'Domain name not found: cushahnursing.org',
+    ].join('\n'),
+    senderEmail: 'myclub@gmail.com',
+  });
+
+  assert.equal(gmailBounce.kind, 'bounce');
+  assert.deepEqual(gmailBounce.emails, ['deannursingedu@cushahnursing.org']);
+
+  // Quoted-printable wrapped recipient header
+  const qpBounce = classifyImapMessage({
+    fromAddress: 'mailer-daemon@googlemail.com',
+    subject: 'Re: Campaign update',
+    bodyText:
+      "Address not found\nFinal-Recipient: rfc822; long.name=\r\n@dead-school.org\nNXDOMAIN",
+    senderEmail: 'myclub@gmail.com',
+  });
+  assert.equal(qpBounce.kind, 'bounce');
+  assert.deepEqual(qpBounce.emails, ['long.name@dead-school.org']);
+});
+
+test('verifyEmailDomainsMx isolates NXDOMAIN/dead domains from timeouts and marks DB rows/draft jobs invalid', async () => {
+  const makeErr = (code: string) => {
+    const err = new Error(code) as Error & { code?: string };
+    err.code = code;
+    return err;
+  };
+
+  const mxResult = await verifyEmailDomainsMx(
+    [
+      'alice@gmail.com',
+      'dean@cushahnursing.org',
+      'bob@cushahnursing.org',
+      'info@fallback-a.test',
+      'dead@nomx.test',
+      'slow@flaky.test',
+    ],
+    {
+      resolver: {
+        resolveMx: async (domain) => {
+          if (domain === 'cushahnursing.org') throw makeErr('ENOTFOUND');
+          if (domain === 'fallback-a.test') throw makeErr('ENODATA');
+          if (domain === 'nomx.test') throw makeErr('ENODATA');
+          if (domain === 'flaky.test') throw makeErr('ETIMEOUT');
+          return [{ exchange: `mx.${domain}`, priority: 10 }];
+        },
+        resolve4: async (domain) => {
+          if (domain === 'fallback-a.test') return ['93.184.216.34'];
+          if (domain === 'nomx.test') throw makeErr('ENODATA');
+          throw makeErr('ENOTFOUND');
+        },
+        resolve6: async (domain) => {
+          if (domain === 'nomx.test') throw makeErr('ENODATA');
+          throw makeErr('ENODATA');
+        },
+      },
+    }
+  );
+
+  // gmail.com short-circuits as known webmail + 4 custom domains checked (deduplicated)
+  assert.equal(mxResult.checkedDomains, 5);
+  assert.equal(mxResult.timeoutDomains, 1);
+  assert.equal(mxResult.deadDomains.size, 2);
+  assert.ok(mxResult.deadDomains.get('cushahnursing.org')?.includes('ENOTFOUND'));
+  assert.ok(mxResult.deadDomains.get('nomx.test')?.includes('no MX/A'));
+  assert.equal(mxResult.deadDomains.has('fallback-a.test'), false);
+  assert.equal(mxResult.deadDomains.has('flaky.test'), false);
+
+  const db = new AppDatabase(':memory:');
+  try {
+    const list = db.createRecipientList('School List', 'schools.csv', ['email', 'name'], [
+      { email: 'alice@gmail.com', name: 'Alice', variables: {}, isValid: true },
+      { email: 'dean@cushahnursing.org', name: 'Dean', variables: {}, isValid: true },
+      { email: 'dead@nomx.test', name: 'Dead', variables: {}, isValid: true },
+    ]);
+    const camp = db.createCampaign({
+      name: 'Draft Cleanup Check',
+      listId: list.id,
+      subjectTemplate: 'Hi',
+      bodyHtmlTemplate: '',
+      bodyTextTemplate: 'Body',
+      bodySourceType: 'editor',
+      aiMode: 'none',
+      protectedTokens: [],
+      senderIds: [],
+      includeUnsubscribe: false,
+      startImmediately: false,
+    });
+    assert.equal(camp.pendingCount, 3);
+
+    const marked = db.markDeadDomainsInvalid(list.id, mxResult.deadDomains)!;
+    assert.equal(marked.deadRecipients.length, 2);
+    assert.equal(marked.list.validCount, 1);
+
+    const updatedRows = db.getRecipientsByList(list.id);
+    const deanRow = updatedRows.find((r) => r.email === 'dean@cushahnursing.org')!;
+    assert.equal(deanRow.isValid, false);
+    assert.ok(deanRow.qualityWarning?.includes('ENOTFOUND'));
+
+    const updatedCamp = db.getCampaign(camp.id)!;
+    assert.equal(updatedCamp.pendingCount, 1);
+    assert.equal(updatedCamp.skippedCount, 2);
+  } finally {
     db.close();
   }
 });

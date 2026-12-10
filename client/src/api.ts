@@ -11,6 +11,7 @@ import type {
   CampaignVariant,
   ContentLintWarning,
   DnsCheckResult,
+  DomainVerifySummary,
   ImapSyncResult,
   LocalLlamaStatusDTO,
   ParsedEmailBody,
@@ -203,6 +204,10 @@ export const api = {
     ),
   deleteList: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/lists/${id}`, { method: 'DELETE' }),
+  verifyListDomains: (id: number) =>
+    apiFetch<DomainVerifySummary>(`/api/lists/${id}/verify-domains`, {
+      method: 'POST',
+    }),
 
   // Suppressions
   listSuppressions: () => apiFetch<SuppressionDTO[]>('/api/suppressions'),
