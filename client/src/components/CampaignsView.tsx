@@ -56,6 +56,7 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
   const [loadingJobs, setLoadingJobs] = useState(false);
   const [logFilter, setLogFilter] = useState<'all' | CampaignJobStatus>('all');
   const [copiedMode, setCopiedMode] = useState<'all' | 'failed' | null>(null);
+  const [exportingCleanId, setExportingCleanId] = useState<number | null>(null);
 
   const selectedCampaign = useMemo(
     () => campaigns.find((c) => c.id === selectedCampaignId) ?? null,
@@ -121,6 +122,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
     onToast('Downloaded CSV logs.');
+  };
+
+  const handleExportCleanList = async (campaignId: number) => {
+    setExportingCleanId(campaignId);
+    try {
+      const res = await api.exportCampaignCleanCsv(campaignId, 'clean');
+      onToast(
+        `Exported ${res.exportedCount} clean contact${res.exportedCount === 1 ? '' : 's'} to ${res.filename}${res.excludedCount > 0 ? ` (excluded ${res.excludedCount} failed/bounced/dead)` : ''}.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Clean list export failed', 'error');
+    } finally {
+      setExportingCleanId(null);
+    }
   };
 
   useEffect(() => {
@@ -387,6 +402,18 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                         <Copy className="h-3.5 w-3.5" /> Reuse
                       </button>
                     )}
+                    {c.status !== 'draft' && c.totalJobs > 0 && (
+                      <button
+                        type="button"
+                        disabled={exportingCleanId === c.id}
+                        onClick={() => void handleExportCleanList(c.id)}
+                        title="Export cleaned recipient CSV for your next run (excludes failed, skipped, bounced, and dead-MX emails)"
+                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        {exportingCleanId === c.id ? 'Exporting...' : 'Clean List CSV'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -491,10 +518,20 @@ export const CampaignsView: React.FC<CampaignsViewProps> = ({
                 )}
                 <button
                   type="button"
+                  disabled={exportingCleanId === selectedCampaign.id}
+                  onClick={() => void handleExportCleanList(selectedCampaign.id)}
+                  title="Download clean recipient CSV for future campaigns (excludes failed, skipped, bounced, and dead-MX emails)"
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {exportingCleanId === selectedCampaign.id ? 'Exporting...' : 'Clean List CSV'}
+                </button>
+                <button
+                  type="button"
                   onClick={handleDownloadCsv}
                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                 >
-                  <Download className="h-3.5 w-3.5" /> CSV
+                  <Download className="h-3.5 w-3.5" /> Logs CSV
                 </button>
                 <button
                   type="button"

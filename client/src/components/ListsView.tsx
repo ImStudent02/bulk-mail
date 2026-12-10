@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Ban,
   Check,
+  Download,
   Edit3,
   Eye,
   FileSpreadsheet,
@@ -68,6 +69,7 @@ export const ListsView: React.FC<ListsViewProps> = ({
   const [verifyingListId, setVerifyingListId] = useState<number | null>(null);
   const verifyingDomains = verifyingListId !== null;
   const [domainCheckNote, setDomainCheckNote] = useState<string | null>(null);
+  const [exportingListId, setExportingListId] = useState<number | null>(null);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
   const [newSuppressReason, setNewSuppressReason] = useState('manual');
@@ -483,6 +485,23 @@ export const ListsView: React.FC<ListsViewProps> = ({
     }
   };
 
+  const handleExportListCsv = async (
+    listId: number,
+    mode: 'clean' | 'all' | 'invalid' = 'clean'
+  ) => {
+    setExportingListId(listId);
+    try {
+      const res = await api.exportListCsv(listId, mode);
+      onToast(
+        `Exported ${res.exportedCount} contact${res.exportedCount === 1 ? '' : 's'} to ${res.filename}${res.excludedCount > 0 ? ` (excluded ${res.excludedCount} invalid/suppressed)` : ''}.`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Export failed', 'error');
+    } finally {
+      setExportingListId(null);
+    }
+  };
+
   const handleSyncAllInboxBounces = async () => {
     if (imapSenders.length === 0) {
       onToast('No sender account has IMAP configured. Edit your Gmail/SMTP sender and verify IMAP Host.', 'error');
@@ -876,6 +895,16 @@ export const ListsView: React.FC<ListsViewProps> = ({
                         )}
                         <button
                           type="button"
+                          disabled={exportingListId === list.id}
+                          onClick={() => void handleExportListCsv(list.id, 'clean')}
+                          title="Export cleaned CSV (skips invalid, dead-MX, and suppressed/bounced emails)"
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          {exportingListId === list.id ? 'Exporting...' : 'Export CSV'}
+                        </button>
+                        <button
+                          type="button"
                           disabled={verifyingDomains}
                           onClick={() => void handleVerifyDomains(list.id)}
                           title="Verify unique domains via DNS MX lookup to catch dead/NXDOMAIN addresses"
@@ -1071,7 +1100,17 @@ export const ListsView: React.FC<ListsViewProps> = ({
                   saved rows — edit OCR typos, verify domains, or remove bad rows
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingListId === inspectingList.list.id}
+                  onClick={() => void handleExportListCsv(inspectingList.list.id, 'clean')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                  title="Download clean CSV excluding invalid, dead-domain, and suppressed emails"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {exportingListId === inspectingList.list.id ? 'Exporting...' : 'Export Clean CSV'}
+                </button>
                 <button
                   type="button"
                   disabled={verifyingDomains}

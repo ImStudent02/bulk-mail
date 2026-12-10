@@ -1866,4 +1866,151 @@ export class AppDatabase {
       createdAt: String(r.created_at),
     }));
   }
+
+  public exportCleanedListRows(
+    listId: number,
+    mode: 'clean' | 'all' | 'invalid' = 'clean'
+  ): {
+    list: RecipientListSummary;
+    columns: string[];
+    rows: Array<{ email: string; name: string; variables: Record<string, string> }>;
+    counts: {
+      total: number;
+      exported: number;
+      excludedInvalid: number;
+      excludedSuppressed: number;
+    };
+  } | null {
+    const list = this.getRecipientList(listId);
+    if (!list) return null;
+
+    const allRows = this.getRecipientsByList(listId, 100000);
+    const excludedInvalid = allRows.filter((r) => !r.isValid).length;
+    const excludedSuppressed = allRows.filter((r) => r.isValid && r.isSuppressed).length;
+
+    const filtered = allRows.filter((r) => {
+      if (mode === 'all') return true;
+      if (mode === 'invalid') return !r.isValid;
+      return r.isValid && !r.isSuppressed;
+    });
+
+    return {
+      list,
+      columns: list.columns,
+      rows: filtered.map((r) => ({
+        email: r.email,
+        name: r.name,
+        variables: r.variables,
+      })),
+      counts: {
+        total: allRows.length,
+        exported: filtered.length,
+        excludedInvalid,
+        excludedSuppressed,
+      },
+    };
+  }
+
+  public exportCleanedCampaignRows(
+    campaignId: number,
+    mode: 'clean' | 'sent_only' = 'clean'
+  ): {
+    campaign: CampaignDTO;
+    columns: string[];
+    rows: Array<{ email: string; name: string; variables: Record<string, string> }>;
+    counts: {
+      total: number;
+      exported: number;
+      excludedFailed: number;
+      excludedSkipped: number;
+      excludedSuppressed: number;
+      excludedInvalid: number;
+      excludedPending: number;
+    };
+  } | null {
+    const campaign = this.getCampaign(campaignId);
+    if (!campaign) return null;
+
+    const list = this.getRecipientList(campaign.listId);
+    const suppressedSet = new Set(
+      this.listSuppressions().map((s) => s.email.toLowerCase())
+    );
+
+    const jobRows = this.db
+      .prepare(
+        `SELECT cj.recipient_email, cj.status, cj.variables_json,
+                r.name AS recipient_name, r.is_valid AS recipient_valid
+         FROM campaign_jobs cj
+         LEFT JOIN recipients r ON r.id = cj.recipient_id
+         WHERE cj.campaign_id = ?
+         ORDER BY cj.id ASC`
+      )
+      .all(campaignId) as Array<Record<string, unknown>>;
+
+    let excludedFailed = 0;
+    let excludedSkipped = 0;
+    let excludedSuppressed = 0;
+    let excludedInvalid = 0;
+    let excludedPending = 0;
+
+    const exportedRows: Array<{
+      email: string;
+      name: string;
+      variables: Record<string, string>;
+    }> = [];
+    const seenEmails = new Set<string>();
+
+    for (const jr of jobRows) {
+      const email = String(jr.recipient_email ?? '').trim();
+      const emailLower = email.toLowerCase();
+      const status = String(jr.status ?? '');
+
+      if (status === 'failed') {
+        excludedFailed++;
+        continue;
+      }
+      if (status === 'skipped') {
+        excludedSkipped++;
+        continue;
+      }
+      if (mode === 'sent_only' && status !== 'sent') {
+        excludedPending++;
+        continue;
+      }
+      if (suppressedSet.has(emailLower)) {
+        excludedSuppressed++;
+        continue;
+      }
+      if (jr.recipient_valid !== null && jr.recipient_valid !== undefined && !Boolean(jr.recipient_valid)) {
+        excludedInvalid++;
+        continue;
+      }
+      if (!email || seenEmails.has(emailLower)) {
+        continue;
+      }
+      seenEmails.add(emailLower);
+
+      const vars = JSON.parse(String(jr.variables_json || '{}')) as Record<string, string>;
+      exportedRows.push({
+        email,
+        name: String(jr.recipient_name ?? vars.name ?? vars.Name ?? ''),
+        variables: vars,
+      });
+    }
+
+    return {
+      campaign,
+      columns: list?.columns ?? [],
+      rows: exportedRows,
+      counts: {
+        total: jobRows.length,
+        exported: exportedRows.length,
+        excludedFailed,
+        excludedSkipped,
+        excludedSuppressed,
+        excludedInvalid,
+        excludedPending,
+      },
+    };
+  }
 }

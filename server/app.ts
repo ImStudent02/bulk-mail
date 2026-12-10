@@ -5,6 +5,7 @@ import express, { Express, NextFunction, Request, Response } from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
 import { lintCampaignContent } from '../shared/contentLint';
+import { buildRecipientsCsv, CleanExportRecipientRow } from '../shared/csv';
 import {
   AIConfigUpdateInput,
   AIMode,
@@ -59,6 +60,27 @@ export interface AppDependencies {
 function parseIdParam(raw: unknown): number | null {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function sendCsvDownload(
+  res: Response,
+  rawBaseName: string,
+  suffix: string,
+  columns: string[],
+  rows: CleanExportRecipientRow[],
+  excludedCount: number
+): void {
+  const safeName = rawBaseName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const filename = `${safeName || 'recipients'}-${suffix}.csv`;
+  const csv = buildRecipientsCsv(columns, rows);
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('X-Export-Count', String(rows.length));
+  res.setHeader('X-Excluded-Count', String(excludedCount));
+  res.send(csv);
 }
 
 function readAppVersion(): string {
@@ -696,6 +718,32 @@ export function createApp(deps: AppDependencies): Express {
     }
   });
 
+  app.get('/api/lists/:id/export', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid list ID' });
+      return;
+    }
+    const rawMode = String(req.query.mode ?? 'clean');
+    const mode: 'clean' | 'all' | 'invalid' =
+      rawMode === 'all' || rawMode === 'invalid' ? rawMode : 'clean';
+    const exported = db.exportCleanedListRows(id, mode);
+    if (!exported) {
+      res.status(404).json({ error: 'List not found' });
+      return;
+    }
+    const excludedCount = Math.max(0, exported.counts.total - exported.counts.exported);
+    const suffix = mode === 'clean' ? 'cleaned' : mode;
+    sendCsvDownload(
+      res,
+      exported.list.name,
+      suffix,
+      exported.columns,
+      exported.rows,
+      excludedCount
+    );
+  });
+
   // -------------------- Email Body File Parser & Templates (50-50) --------------------
 
   app.post('/api/body/parse', upload.single('file'), async (req, res) => {
@@ -1316,6 +1364,30 @@ export function createApp(deps: AppDependencies): Express {
     }
     void worker.tick();
     res.json(updated);
+  });
+
+  app.get('/api/campaigns/:id/export-clean', (req, res) => {
+    const id = parseIdParam(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid campaign ID' });
+      return;
+    }
+    const rawMode = String(req.query.mode ?? 'clean');
+    const mode: 'clean' | 'sent_only' = rawMode === 'sent_only' ? 'sent_only' : 'clean';
+    const exported = db.exportCleanedCampaignRows(id, mode);
+    if (!exported) {
+      res.status(404).json({ error: 'Campaign not found' });
+      return;
+    }
+    const excludedCount = Math.max(0, exported.counts.total - exported.counts.exported);
+    sendCsvDownload(
+      res,
+      exported.campaign.name,
+      'cleaned-list',
+      exported.columns,
+      exported.rows,
+      excludedCount
+    );
   });
 
   app.post('/api/campaigns/send-test', async (req, res) => {

@@ -1,4 +1,5 @@
 import type { CampaignDTO, CampaignJobDTO } from '../../../shared/types';
+import { escapeCsvCell } from '../../../shared/csv';
 
 /**
  * Copies text reliably on both HTTPS/localhost and plain HTTP LAN URLs.
@@ -59,14 +60,6 @@ export function formatCampaignLogsText(
   });
 
   return [...header, ...lines].join('\n');
-}
-
-function escapeCsvCell(val: unknown): string {
-  const str = String(val ?? '');
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
 }
 
 export function formatCampaignLogsCsv(jobs: CampaignJobDTO[]): string {

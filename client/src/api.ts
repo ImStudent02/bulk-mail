@@ -58,6 +58,38 @@ async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
   return data as T;
 }
 
+async function downloadCsvFromEndpoint(
+  url: string,
+  fallbackFilename: string
+): Promise<{ filename: string; exportedCount: number; excludedCount: number }> {
+  const res = await fetch(url, { credentials: 'include' });
+  if (res.status === 401) {
+    throw new UnauthorizedError('Passcode required');
+  }
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || data.message || `Export failed (${res.status})`);
+  }
+
+  const blob = await res.blob();
+  const disp = res.headers.get('Content-Disposition') || '';
+  const nameMatch = disp.match(/filename="([^"]+)"/i);
+  const filename = nameMatch ? nameMatch[1] : fallbackFilename;
+  const exportedCount = Number(res.headers.get('X-Export-Count') ?? 0);
+  const excludedCount = Number(res.headers.get('X-Excluded-Count') ?? 0);
+
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(objectUrl);
+
+  return { filename, exportedCount, excludedCount };
+}
+
 export interface PreviewOutputItem {
   subject: string;
   bodyText: string;
@@ -208,6 +240,11 @@ export const api = {
     apiFetch<DomainVerifySummary>(`/api/lists/${id}/verify-domains`, {
       method: 'POST',
     }),
+  exportListCsv: (id: number, mode: 'clean' | 'all' | 'invalid' = 'clean') =>
+    downloadCsvFromEndpoint(
+      `/api/lists/${id}/export?mode=${encodeURIComponent(mode)}`,
+      `list-${id}-${mode}.csv`
+    ),
 
   // Suppressions
   listSuppressions: () => apiFetch<SuppressionDTO[]>('/api/suppressions'),
@@ -437,6 +474,11 @@ export const api = {
     apiFetch<CampaignDTO>(`/api/campaigns/${id}/stop`, { method: 'POST' }),
   retryFailedCampaign: (id: number) =>
     apiFetch<CampaignDTO>(`/api/campaigns/${id}/retry-failed`, { method: 'POST' }),
+  exportCampaignCleanCsv: (id: number, mode: 'clean' | 'sent_only' = 'clean') =>
+    downloadCsvFromEndpoint(
+      `/api/campaigns/${id}/export-clean?mode=${encodeURIComponent(mode)}`,
+      `campaign-${id}-cleaned-list.csv`
+    ),
   deleteCampaign: (id: number) =>
     apiFetch<{ ok: boolean }>(`/api/campaigns/${id}`, { method: 'DELETE' }),
   sendTestEmail: (input: {

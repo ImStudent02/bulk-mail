@@ -1,6 +1,6 @@
 {
   "name": "bulkmail-studio",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "license": "MIT",
   "private": true,
   "description": "Free LAN-ready bulk email web app with multi-sender rotation, Excel/DOCX uploads, and pluggable AI rewriting.",
