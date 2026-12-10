@@ -82,6 +82,7 @@ test('formats campaign logs cleanly as readable text and RFC-4180 CSV', () => {
   assert.ok(txt.includes('Error: 550 5.1.1 User unknown, rejected'));
 
   const csv = formatCampaignLogsCsv(sampleJobs);
+  assert.ok(csv.startsWith('\uFEFFRecipient Email,'));
   const lines = csv.split('\r\n');
   assert.equal(lines.length, 3);
   assert.ok(lines[1].includes('"Hi, ""Alex"""'));

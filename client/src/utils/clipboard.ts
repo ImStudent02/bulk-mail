@@ -87,5 +87,5 @@ export function formatCampaignLogsCsv(jobs: CampaignJobDTO[]): string {
       .map(escapeCsvCell)
       .join(',')
   );
-  return [headers.join(','), ...rows].join('\r\n');
+  return `\uFEFF${[headers.join(','), ...rows].join('\r\n')}`;
 }
