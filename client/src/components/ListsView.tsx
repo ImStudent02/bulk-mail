@@ -65,7 +65,8 @@ export const ListsView: React.FC<ListsViewProps> = ({
   );
   const [lastSelectedRecipientId, setLastSelectedRecipientId] = useState<number | null>(null);
   const [bulkRecipientBusy, setBulkRecipientBusy] = useState(false);
-  const [verifyingDomains, setVerifyingDomains] = useState(false);
+  const [verifyingListId, setVerifyingListId] = useState<number | null>(null);
+  const verifyingDomains = verifyingListId !== null;
   const [domainCheckNote, setDomainCheckNote] = useState<string | null>(null);
 
   const [newSuppressEmail, setNewSuppressEmail] = useState('');
@@ -453,10 +454,12 @@ export const ListsView: React.FC<ListsViewProps> = ({
   };
 
   const handleVerifyDomains = async (listId: number) => {
-    setVerifyingDomains(true);
+    setVerifyingListId(listId);
     try {
       const res = await api.verifyListDomains(listId);
       const reloaded = await api.getListRecipients(listId, 10000);
+      setInspectQuery('');
+      setEditingRecipientId(null);
       setInspectingList(reloaded);
       await onRefresh();
 
@@ -469,12 +472,14 @@ export const ListsView: React.FC<ListsViewProps> = ({
       if (res.deadRecipients.length > 0) {
         setSelectedRecipientIds(new Set(res.deadRecipients.map((d) => d.id)));
         setInspectFilter('invalid');
+      } else {
+        setSelectedRecipientIds(new Set());
       }
       onToast(msg, res.deadRecipientCount > 0 ? 'error' : 'success');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Domain verification failed', 'error');
     } finally {
-      setVerifyingDomains(false);
+      setVerifyingListId(null);
     }
   };
 
@@ -581,29 +586,42 @@ export const ListsView: React.FC<ListsViewProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex rounded-xl bg-slate-100 p-1">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setSubTab('lists')}
-            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-              subTab === 'lists'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
+            disabled={syncingInboxBounces}
+            onClick={() => void handleSyncAllInboxBounces()}
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+            title="Scan your configured Gmail / IMAP inbox for bounced emails (including Address not found / NXDOMAIN)"
           >
-            Lists ({lists.length})
+            <RefreshCw className={`h-3.5 w-3.5 ${syncingInboxBounces ? 'animate-spin' : ''}`} />
+            {syncingInboxBounces ? 'Scanning Inbox...' : 'Sync Bounces (Inbox)'}
           </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('suppressions')}
-            className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
-              subTab === 'suppressions'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Unsubscribed / Blocked ({suppressions.length})
-          </button>
+
+          <div className="inline-flex rounded-xl bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setSubTab('lists')}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                subTab === 'lists'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Lists ({lists.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('suppressions')}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${
+                subTab === 'suppressions'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Unsubscribed / Blocked ({suppressions.length})
+            </button>
+          </div>
         </div>
       </div>
 
@@ -858,6 +876,16 @@ export const ListsView: React.FC<ListsViewProps> = ({
                         )}
                         <button
                           type="button"
+                          disabled={verifyingDomains}
+                          onClick={() => void handleVerifyDomains(list.id)}
+                          title="Verify unique domains via DNS MX lookup to catch dead/NXDOMAIN addresses"
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+                        >
+                          <Globe className="h-3.5 w-3.5" />
+                          {verifyingListId === list.id ? 'Checking...' : 'Check MX'}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handleInspect(list.id, 'all')}
                           className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                         >
@@ -890,19 +918,19 @@ export const ListsView: React.FC<ListsViewProps> = ({
                 Any email here is automatically skipped across all campaigns.
               </p>
             </div>
-            {imapSenders.length > 0 && (
-              <button
-                type="button"
-                disabled={syncingInboxBounces}
-                onClick={() => void handleSyncAllInboxBounces()}
-                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${syncingInboxBounces ? 'animate-spin' : ''}`} />
-                {syncingInboxBounces
-                  ? 'Scanning Inbox...'
-                  : `Sync Bounces from Inbox (${imapSenders.length})`}
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={syncingInboxBounces}
+              onClick={() => void handleSyncAllInboxBounces()}
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingInboxBounces ? 'animate-spin' : ''}`} />
+              {syncingInboxBounces
+                ? 'Scanning Inbox...'
+                : imapSenders.length > 0
+                  ? `Sync Bounces from Inbox (${imapSenders.length})`
+                  : 'Sync Bounces from Inbox'}
+            </button>
           </div>
 
           <form
